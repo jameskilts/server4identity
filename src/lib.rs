@@ -1,6 +1,9 @@
+#[cfg(feature = "axum")]
+pub mod axum_adapter;
 pub mod crypto;
 pub(crate) mod endpoints;
 pub mod error;
+pub mod http;
 pub mod interaction;
 pub mod models;
 pub mod saml;
@@ -16,6 +19,9 @@ pub use crypto::{
     create_hash_claim, verify_pkce,
 };
 pub use error::{Error, ProtocolError};
+pub use http::{
+    BuiltInServer, HttpApp, HttpHeaders, HttpMethod, HttpRequest, HttpResponse, ServerHandle,
+};
 pub use interaction::{
     AuthorizationContext, BackchannelLoginRequest, ConsentResponse, DEFAULT_SESSION_COOKIE_NAME,
     DEFAULT_SESSION_STATE_COOKIE_NAME, DeviceAuthorizationContext, InteractionService,
@@ -42,4 +48,4 @@ pub use stores::{
     ServerSideSessionStore, SigningKeyStore, TestUserStore, UserStore,
 };
 pub use tokens::{TokenResponse, TokenValidationResult};
-pub use util::BoxFuture;
+pub use util::{BoxFuture, block_on};

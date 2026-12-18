@@ -1,6 +1,7 @@
 use crate::{
     crypto::verify_pkce,
     error::ProtocolError,
+    http::{HttpHeaders, HttpRequest, HttpResponse},
     interaction::{ciba_key, device_code_key},
     models::{
         AuthorizationCodeData, BackchannelAuthRequestData, Client, DPoPValidationMode,
@@ -12,33 +13,21 @@ use crate::{
         AccessTokenRequest, IdentityTokenRequest, TokenResponse, consume_or_update_refresh_token,
         create_access_token, create_identity_token, create_refresh_token,
     },
-    util::{json_response, now_unix, parse_form_urlencoded_multi},
+    util::now_unix,
     validation::{
         authenticate_client, validate_dpop_proof, validate_resource_indicators, validate_scopes,
     },
 };
-use axum::{
-    extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::IntoResponse,
-};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub async fn token(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Result<impl IntoResponse, ProtocolError> {
-    let base_url = state.resolve_base_url(&headers);
+pub async fn token(state: &ServerState, req: &HttpRequest) -> Result<HttpResponse, ProtocolError> {
+    let base_url = state.resolve_base_url(&req.headers);
     let issuer = state.resolve_issuer(&base_url);
     let token_url = format!("{base_url}/connect/token");
     let expected_audiences = vec![token_url.clone(), issuer.clone()];
 
-    let pairs = parse_form_urlencoded_multi(&body);
+    let pairs = req.form_params_multi();
     let mut form = HashMap::new();
     let mut requested_resources = Vec::new();
     for (k, v) in pairs {
@@ -50,7 +39,8 @@ pub async fn token(
     }
 
     let client =
-        authenticate_client(&headers, &form, state.clients.as_ref(), &expected_audiences).await?;
+        authenticate_client(&req.headers, &form, state.clients.as_ref(), &expected_audiences)
+            .await?;
 
     let require_dpop_nonce = client.require_dpop
         && matches!(
@@ -58,7 +48,7 @@ pub async fn token(
             DPoPValidationMode::Nonce | DPoPValidationMode::IatAndNonce
         );
     let dpop_info = validate_dpop_proof(
-        &headers,
+        &req.headers,
         "POST",
         &token_url,
         None,
@@ -87,7 +77,7 @@ pub async fn token(
             ));
         }
         handle_refresh_token(
-            &state,
+            state,
             &issuer,
             &client,
             &form,
@@ -105,7 +95,7 @@ pub async fn token(
         match grant_type {
             GrantType::AuthorizationCode => {
                 handle_authorization_code(
-                    &state,
+                    state,
                     &issuer,
                     &client,
                     &form,
@@ -116,7 +106,7 @@ pub async fn token(
             }
             GrantType::ClientCredentials => {
                 handle_client_credentials(
-                    &state,
+                    state,
                     &issuer,
                     &client,
                     &form,
@@ -127,7 +117,7 @@ pub async fn token(
             }
             GrantType::ResourceOwnerPassword => {
                 handle_password(
-                    &state,
+                    state,
                     &issuer,
                     &client,
                     &form,
@@ -138,7 +128,7 @@ pub async fn token(
             }
             GrantType::DeviceCode => {
                 handle_device_code(
-                    &state,
+                    state,
                     &issuer,
                     &client,
                     &form,
@@ -148,11 +138,11 @@ pub async fn token(
                 .await?
             }
             GrantType::Ciba => {
-                handle_ciba(&state, &issuer, &client, &form, &requested_resources, dpop_jkt).await?
+                handle_ciba(state, &issuer, &client, &form, &requested_resources, dpop_jkt).await?
             }
             GrantType::Custom(ref custom_gt) => {
                 handle_extension_grant(
-                    &state,
+                    state,
                     &issuer,
                     &client,
                     custom_gt,
@@ -170,10 +160,10 @@ pub async fn token(
         }
     };
 
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp_headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    Ok(json_response(StatusCode::OK, resp_headers, &response))
+    let mut resp_headers = HttpHeaders::new();
+    resp_headers.insert("Cache-Control", "no-store");
+    resp_headers.insert("Pragma", "no-cache");
+    Ok(HttpResponse::json(200, resp_headers, &response))
 }
 
 async fn handle_authorization_code(

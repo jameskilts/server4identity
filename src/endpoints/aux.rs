@@ -1,6 +1,7 @@
 use crate::{
     crypto::{random_handle, random_user_code},
     error::ProtocolError,
+    http::{HttpHeaders, HttpRequest, HttpResponse},
     interaction::{
         InteractionService, ciba_key, device_code_key, device_user_key,
         extract_session_id_from_headers, logout_key,
@@ -15,19 +16,11 @@ use crate::{
         effective_subject_id, revoke_tokens_for_session, validate_access_token, validate_jwt,
         validate_presented_access_token,
     },
-    util::{
-        append_query_param, html_escape, json_response, now_unix, parse_form_urlencoded,
-        parse_form_urlencoded_multi,
-    },
+    util::{append_query_param, html_escape, now_unix},
     validation::{
         authenticate_api_resource, authenticate_client, extract_access_token_and_scheme,
         validate_resource_indicators, validate_scopes,
     },
-};
-use axum::{
-    extract::{RawQuery, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{Html, IntoResponse, Redirect, Response},
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -41,36 +34,35 @@ use std::{
 // -----------------------------------------------------------------------------
 
 pub async fn userinfo_get(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse, ProtocolError> {
-    process_userinfo(state, headers, "GET", None).await
+    state: &ServerState,
+    req: &HttpRequest,
+) -> Result<HttpResponse, ProtocolError> {
+    process_userinfo(state, req, "GET", None).await
 }
 
 pub async fn userinfo_post(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Result<impl IntoResponse, ProtocolError> {
-    let form = parse_form_urlencoded(&body);
-    process_userinfo(state, headers, "POST", Some(form)).await
+    state: &ServerState,
+    req: &HttpRequest,
+) -> Result<HttpResponse, ProtocolError> {
+    let form = req.form_params();
+    process_userinfo(state, req, "POST", Some(form)).await
 }
 
 async fn process_userinfo(
-    state: Arc<ServerState>,
-    headers: HeaderMap,
+    state: &ServerState,
+    req: &HttpRequest,
     method: &str,
     form: Option<HashMap<String, String>>,
-) -> Result<impl IntoResponse, ProtocolError> {
-    let base_url = state.resolve_base_url(&headers);
+) -> Result<HttpResponse, ProtocolError> {
+    let base_url = state.resolve_base_url(&req.headers);
     let issuer = state.resolve_issuer(&base_url);
     let userinfo_url = format!("{base_url}/connect/userinfo");
-    let (scheme, token) = extract_access_token_and_scheme(&headers, form.as_ref())?;
+    let (scheme, token) = extract_access_token_and_scheme(&req.headers, form.as_ref())?;
 
     let validation = validate_presented_access_token(
         scheme,
         &token,
-        &headers,
+        &req.headers,
         method,
         &userinfo_url,
         &issuer,
@@ -160,9 +152,9 @@ async fn process_userinfo(
         }
     }
 
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(json_response(StatusCode::OK, resp_headers, &Value::Object(out)))
+    let mut resp_headers = HttpHeaders::new();
+    resp_headers.insert("Cache-Control", "no-store");
+    Ok(HttpResponse::json(200, resp_headers, &Value::Object(out)))
 }
 
 // -----------------------------------------------------------------------------
@@ -170,18 +162,17 @@ async fn process_userinfo(
 // -----------------------------------------------------------------------------
 
 pub async fn introspect(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Result<impl IntoResponse, ProtocolError> {
-    let form = parse_form_urlencoded(&body);
-    let api = authenticate_api_resource(&headers, &form, state.resources.as_ref()).await?;
+    state: &ServerState,
+    req: &HttpRequest,
+) -> Result<HttpResponse, ProtocolError> {
+    let form = req.form_params();
+    let api = authenticate_api_resource(&req.headers, &form, state.resources.as_ref()).await?;
     let token = form
         .get("token")
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ProtocolError::invalid_request("missing token parameter"))?;
 
-    let base_url = state.resolve_base_url(&headers);
+    let base_url = state.resolve_base_url(&req.headers);
     let issuer = state.resolve_issuer(&base_url);
 
     let mut resp_body = Map::new();
@@ -195,7 +186,7 @@ pub async fn introspect(
     .await
     else {
         resp_body.insert("active".into(), Value::Bool(false));
-        return Ok(json_response(StatusCode::OK, HeaderMap::new(), &Value::Object(resp_body)));
+        return Ok(HttpResponse::json(200, HttpHeaders::new(), &Value::Object(resp_body)));
     };
 
     let api_scopes: HashSet<&str> = api.scopes.iter().map(String::as_str).collect();
@@ -208,7 +199,7 @@ pub async fn introspect(
 
     if visible_scopes.is_empty() {
         resp_body.insert("active".into(), Value::Bool(false));
-        return Ok(json_response(StatusCode::OK, HeaderMap::new(), &Value::Object(resp_body)));
+        return Ok(HttpResponse::json(200, HttpHeaders::new(), &Value::Object(resp_body)));
     }
 
     for (k, v) in validation.claims {
@@ -218,7 +209,7 @@ pub async fn introspect(
     }
     resp_body.insert("active".into(), Value::Bool(true));
     resp_body.insert("scope".into(), Value::String(visible_scopes.join(" ")));
-    Ok(json_response(StatusCode::OK, HeaderMap::new(), &Value::Object(resp_body)))
+    Ok(HttpResponse::json(200, HttpHeaders::new(), &Value::Object(resp_body)))
 }
 
 // -----------------------------------------------------------------------------
@@ -226,17 +217,17 @@ pub async fn introspect(
 // -----------------------------------------------------------------------------
 
 pub async fn revocation(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Result<impl IntoResponse, ProtocolError> {
-    let form = parse_form_urlencoded(&body);
-    let base_url = state.resolve_base_url(&headers);
+    state: &ServerState,
+    req: &HttpRequest,
+) -> Result<HttpResponse, ProtocolError> {
+    let form = req.form_params();
+    let base_url = state.resolve_base_url(&req.headers);
     let issuer = state.resolve_issuer(&base_url);
     let expected_audiences = vec![format!("{base_url}/connect/revocation"), issuer];
 
     let client =
-        authenticate_client(&headers, &form, state.clients.as_ref(), &expected_audiences).await?;
+        authenticate_client(&req.headers, &form, state.clients.as_ref(), &expected_audiences)
+            .await?;
 
     let token = form
         .get("token")
@@ -246,15 +237,15 @@ pub async fn revocation(
     let hint = form.get("token_type_hint").map(String::as_str);
     match hint {
         None => {
-            if !revoke_reference_token(&state, token, &client.client_id).await? {
-                let _ = revoke_refresh_token(&state, token, &client.client_id).await?;
+            if !revoke_reference_token(state, token, &client.client_id).await? {
+                let _ = revoke_refresh_token(state, token, &client.client_id).await?;
             }
         }
         Some("access_token") => {
-            let _ = revoke_reference_token(&state, token, &client.client_id).await?;
+            let _ = revoke_reference_token(state, token, &client.client_id).await?;
         }
         Some("refresh_token") => {
-            let _ = revoke_refresh_token(&state, token, &client.client_id).await?;
+            let _ = revoke_refresh_token(state, token, &client.client_id).await?;
         }
         Some(other) => {
             return Err(ProtocolError::unsupported_token_type(format!(
@@ -263,7 +254,7 @@ pub async fn revocation(
         }
     }
 
-    Ok(StatusCode::OK)
+    Ok(HttpResponse::empty(200))
 }
 
 async fn revoke_reference_token(
@@ -345,17 +336,17 @@ struct DeviceAuthorizationResponse {
 }
 
 pub async fn device_authorization(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Result<impl IntoResponse, ProtocolError> {
-    let form = parse_form_urlencoded(&body);
-    let base_url = state.resolve_base_url(&headers);
+    state: &ServerState,
+    req: &HttpRequest,
+) -> Result<HttpResponse, ProtocolError> {
+    let form = req.form_params();
+    let base_url = state.resolve_base_url(&req.headers);
     let issuer = state.resolve_issuer(&base_url);
     let expected_audiences = vec![format!("{base_url}/connect/deviceauthorization"), issuer];
 
     let client =
-        authenticate_client(&headers, &form, state.clients.as_ref(), &expected_audiences).await?;
+        authenticate_client(&req.headers, &form, state.clients.as_ref(), &expected_audiences)
+            .await?;
 
     if !client.allowed_grant_types.contains(&GrantType::DeviceCode) {
         return Err(ProtocolError::unauthorized_client(
@@ -446,10 +437,10 @@ pub async fn device_authorization(
         &user_code,
     );
 
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(json_response(
-        StatusCode::OK,
+    let mut resp_headers = HttpHeaders::new();
+    resp_headers.insert("Cache-Control", "no-store");
+    Ok(HttpResponse::json(
+        200,
         resp_headers,
         &DeviceAuthorizationResponse {
             device_code,
@@ -474,11 +465,10 @@ struct CibaResponse {
 }
 
 pub async fn ciba_backchannel_auth(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Result<impl IntoResponse, ProtocolError> {
-    let pairs = parse_form_urlencoded_multi(&body);
+    state: &ServerState,
+    req: &HttpRequest,
+) -> Result<HttpResponse, ProtocolError> {
+    let pairs = req.form_params_multi();
     let mut form = HashMap::new();
     let mut requested_resources = Vec::new();
     for (k, v) in pairs {
@@ -489,12 +479,13 @@ pub async fn ciba_backchannel_auth(
         }
     }
 
-    let base_url = state.resolve_base_url(&headers);
+    let base_url = state.resolve_base_url(&req.headers);
     let issuer = state.resolve_issuer(&base_url);
     let expected_audiences = vec![format!("{base_url}/connect/ciba"), issuer.clone()];
 
     let client =
-        authenticate_client(&headers, &form, state.clients.as_ref(), &expected_audiences).await?;
+        authenticate_client(&req.headers, &form, state.clients.as_ref(), &expected_audiences)
+            .await?;
     if !client.allowed_grant_types.contains(&GrantType::Ciba) {
         return Err(ProtocolError::unauthorized_client(
             "client is not authorized for CIBA grant",
@@ -577,10 +568,10 @@ pub async fn ciba_backchannel_auth(
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?;
 
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(json_response(
-        StatusCode::OK,
+    let mut resp_headers = HttpHeaders::new();
+    resp_headers.insert("Cache-Control", "no-store");
+    Ok(HttpResponse::json(
+        200,
         resp_headers,
         &CibaResponse {
             auth_req_id,
@@ -594,34 +585,26 @@ pub async fn ciba_backchannel_auth(
 // End Session & Check Session Endpoints (OIDC RP-Initiated Logout / Session Mgmt)
 // -----------------------------------------------------------------------------
 
-pub async fn end_session_get(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    RawQuery(raw_query): RawQuery,
-) -> Response {
-    let params = parse_form_urlencoded(raw_query.as_deref().unwrap_or(""));
-    process_end_session(state, headers, params).await
+pub async fn end_session_get(state: Arc<ServerState>, req: &HttpRequest) -> HttpResponse {
+    let params = req.query_params();
+    process_end_session(state, &req.headers, params).await
 }
 
-pub async fn end_session_post(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
-    let params = parse_form_urlencoded(&body);
-    process_end_session(state, headers, params).await
+pub async fn end_session_post(state: Arc<ServerState>, req: &HttpRequest) -> HttpResponse {
+    let params = req.form_params();
+    process_end_session(state, &req.headers, params).await
 }
 
 async fn process_end_session(
     state: Arc<ServerState>,
-    headers: HeaderMap,
+    headers: &HttpHeaders,
     params: HashMap<String, String>,
-) -> Response {
-    let base_url = state.resolve_base_url(&headers);
+) -> HttpResponse {
+    let base_url = state.resolve_base_url(headers);
     let issuer = state.resolve_issuer(&base_url);
     let now = now_unix();
 
-    let session_opt = extract_session_id_from_headers(&headers, &state.options.session_cookie_name)
+    let session_opt = extract_session_id_from_headers(headers, &state.options.session_cookie_name)
         .and_then(|sid| state.sessions.get(&sid, now));
 
     let mut validated_client_id: Option<String> = None;
@@ -695,7 +678,7 @@ async fn process_end_session(
     }
 
     if state.options.auto_sign_out_on_end_session {
-        let mut resp_headers = HeaderMap::new();
+        let mut resp_headers = HttpHeaders::new();
         if let Some(sess) = &session_opt {
             let interaction = InteractionService {
                 state: Arc::clone(&state),
@@ -710,10 +693,12 @@ async fn process_end_session(
             .await;
         }
         let callback_url = format!("{base_url}/connect/endsession/callback?endSessionId={logout_id}");
-        if let Ok(val) = HeaderValue::from_str(&callback_url) {
-            resp_headers.insert(header::LOCATION, val);
-        }
-        return (StatusCode::FOUND, resp_headers).into_response();
+        resp_headers.insert("Location", callback_url);
+        return HttpResponse {
+            status: 302,
+            headers: resp_headers,
+            body: Vec::new(),
+        };
     }
 
     let logout_url = append_query_param(
@@ -721,16 +706,13 @@ async fn process_end_session(
         &state.options.user_interaction.logout_id_parameter,
         &logout_id,
     );
-    Redirect::to(&logout_url).into_response()
+    HttpResponse::redirect(logout_url)
 }
 
-pub async fn end_session_callback(
-    State(state): State<Arc<ServerState>>,
-    RawQuery(raw_query): RawQuery,
-) -> Response {
-    let params = parse_form_urlencoded(raw_query.as_deref().unwrap_or(""));
+pub async fn end_session_callback(state: &ServerState, req: &HttpRequest) -> HttpResponse {
+    let params = req.query_params();
     let Some(end_session_id) = params.get("endSessionId").filter(|s| !s.is_empty()) else {
-        return Html("<html><body>Signed out.</body></html>".to_owned()).into_response();
+        return HttpResponse::html(200, "<html><body>Signed out.</body></html>");
     };
 
     let msg: Option<LogoutMessage> = state
@@ -742,7 +724,7 @@ pub async fn end_session_callback(
         .and_then(|g| serde_json::from_str(&g.data).ok());
 
     let Some(msg) = msg else {
-        return Html("<html><body>Signed out.</body></html>".to_owned()).into_response();
+        return HttpResponse::html(200, "<html><body>Signed out.</body></html>");
     };
 
     let mut iframe_urls = Vec::new();
@@ -785,16 +767,21 @@ pub async fn end_session_callback(
         _ => String::new(),
     };
 
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store, no-cache"));
-    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    let mut headers = HttpHeaders::new();
+    headers.insert("Cache-Control", "no-store, no-cache");
+    headers.insert("Pragma", "no-cache");
+    headers.insert("Content-Type", "text/html; charset=utf-8");
     let html = format!(
         "<!DOCTYPE html><html><head>{redirect_meta}</head><body>{iframes_html}<p>Signed out.</p></body></html>"
     );
-    (headers, Html(html)).into_response()
+    HttpResponse {
+        status: 200,
+        headers,
+        body: html.into_bytes(),
+    }
 }
 
-pub async fn check_session(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+pub fn check_session(state: &ServerState) -> HttpResponse {
     let cookie_name = html_escape(&state.options.session_state_cookie_name);
     let html = format!(
         r#"<!DOCTYPE html>
@@ -831,5 +818,5 @@ window.addEventListener("message", async function(e) {{
 </body>
 </html>"#
     );
-    Html(html)
+    HttpResponse::html(200, html)
 }

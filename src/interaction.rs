@@ -1,6 +1,7 @@
 use crate::{
     crypto::random_handle,
     error::Error,
+    http::HttpHeaders,
     models::{
         ApiScope, BackchannelAuthRequestData, Client, DeviceCodeData, ErrorMessage, GrantFilter,
         IdentityResource, LogoutMessage, PendingAuthorizeRequest, PersistedGrant, SessionFilter,
@@ -9,7 +10,6 @@ use crate::{
     server::ServerState,
     util::{format_set_cookie, now_unix, parse_cookies, parse_form_urlencoded},
 };
-use axum::http::{HeaderMap, HeaderValue, header};
 use std::sync::Arc;
 
 pub const DEFAULT_SESSION_COOKIE_NAME: &str = "idsrv.session";
@@ -32,11 +32,9 @@ pub struct SessionCookies {
 }
 
 impl SessionCookies {
-    pub fn apply(&self, headers: &mut HeaderMap) {
+    pub fn apply(&self, headers: &mut HttpHeaders) {
         for raw in &self.set_cookie_headers {
-            if let Ok(val) = HeaderValue::from_str(raw) {
-                headers.append(header::SET_COOKIE, val);
-            }
+            headers.append("Set-Cookie", raw.clone());
         }
     }
 }
@@ -467,7 +465,7 @@ impl SessionManagementService {
     }
 }
 
-pub(crate) fn extract_session_id_from_headers(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+pub(crate) fn extract_session_id_from_headers(headers: &HttpHeaders, cookie_name: &str) -> Option<String> {
     parse_cookies(headers)
         .remove(cookie_name)
         .filter(|s| !s.is_empty())

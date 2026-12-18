@@ -1,60 +1,9 @@
-use axum::{
-    Router,
-    extract::{RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
-    response::{Html, IntoResponse, Redirect},
-    routing::get,
-};
 use identity_server::{
-    ApiResource, ApiScope, Client, ConsentResponse, GrantType, IdentityResource, IdentityServer,
-    InteractionService, Subject, TestUser, util::parse_form_urlencoded,
+    ApiResource, ApiScope, Client, ConsentResponse, GrantType, HttpResponse, IdentityResource,
+    IdentityServer, Subject, TestUser,
 };
 
-async fn login_page(RawQuery(raw_query): RawQuery) -> Html<String> {
-    let q = parse_form_urlencoded(raw_query.as_deref().unwrap_or(""));
-    let return_url = q.get("returnUrl").cloned().unwrap_or_default();
-    Html(format!(
-        "<form method='post' action='/account/login'>\
-         <input name='return_url' type='hidden' value='{return_url}' />\
-         <input name='username' value='alice' />\
-         <button type='submit'>Sign in</button></form>"
-    ))
-}
-
-async fn login_submit(
-    State(interaction): State<InteractionService>,
-    body: String,
-) -> impl IntoResponse {
-    let form = parse_form_urlencoded(&body);
-    let username = form.get("username").cloned().unwrap_or_else(|| "alice".into());
-    let return_url = form.get("return_url").cloned().unwrap_or_default();
-
-    let subject = Subject::new(username)
-        .claim("name", "Alice Smith")
-        .claim("email", "alice@example.com");
-    let cookies = interaction.sign_in(subject).expect("sign_in");
-    let mut headers = HeaderMap::new();
-    cookies.apply(&mut headers);
-    headers.insert(header::LOCATION, return_url.parse().unwrap());
-    (StatusCode::FOUND, headers)
-}
-
-async fn consent_auto(
-    State(interaction): State<InteractionService>,
-    RawQuery(raw_query): RawQuery,
-) -> impl IntoResponse {
-    let q = parse_form_urlencoded(raw_query.as_deref().unwrap_or(""));
-    let return_url = q.get("returnUrl").cloned().unwrap_or_default();
-    if let Ok(Some(ctx)) = interaction.get_authorization_context(&return_url).await {
-        let _ = interaction
-            .grant_consent(&return_url, None, ConsentResponse::allow(ctx.scopes))
-            .await;
-    }
-    Redirect::to(&return_url)
-}
-
-#[tokio::main]
-async fn main() {
+fn main() {
     let server = IdentityServer::builder()
         .with_developer_signing_key()
         .with_identity_resources(IdentityResource::standard_all())
@@ -77,18 +26,58 @@ async fn main() {
         .build()
         .expect("build identity server");
 
-    let app = Router::new()
-        .route("/account/login", get(login_page).post(login_submit))
-        .route("/consent", get(consent_auto))
-        .with_state(server.interaction())
-        .merge(server.router());
+    let login_interaction = server.interaction();
+    let consent_interaction = server.interaction();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:5000")
-        .await
-        .expect("bind");
+    let app = server
+        .app()
+        .get_sync("/account/login", |req| {
+            let return_url = req
+                .query_params()
+                .get("returnUrl")
+                .cloned()
+                .unwrap_or_default();
+            HttpResponse::html(
+                200,
+                format!(
+                    "<form method='post' action='/account/login'>\
+                     <input name='return_url' type='hidden' value='{return_url}' />\
+                     <input name='username' value='alice' />\
+                     <button type='submit'>Sign in</button></form>"
+                ),
+            )
+        })
+        .post_sync("/account/login", move |req| {
+            let form = req.form_params();
+            let username = form.get("username").cloned().unwrap_or_else(|| "alice".into());
+            let return_url = form.get("return_url").cloned().unwrap_or_default();
+            let subject = Subject::new(username)
+                .claim("name", "Alice Smith")
+                .claim("email", "alice@example.com");
+            let cookies = login_interaction.sign_in(subject).expect("sign_in");
+            HttpResponse::redirect(return_url).with_cookies(&cookies)
+        })
+        .get("/consent", move |req| {
+            let interaction = consent_interaction.clone();
+            Box::pin(async move {
+                let return_url = req
+                    .query_params()
+                    .get("returnUrl")
+                    .cloned()
+                    .unwrap_or_default();
+                if let Ok(Some(ctx)) = interaction.get_authorization_context(&return_url).await {
+                    let _ = interaction
+                        .grant_consent(&return_url, None, ConsentResponse::allow(ctx.scopes))
+                        .await;
+                }
+                HttpResponse::redirect(return_url)
+            })
+        });
+
+    let listener = app.bind("127.0.0.1:5000").expect("bind");
     println!(
-        "IdentityServer listening on http://{}",
+        "IdentityServer (framework-free) listening on http://{}",
         listener.local_addr().unwrap()
     );
-    axum::serve(listener, app).await.expect("serve");
+    listener.serve().expect("serve");
 }

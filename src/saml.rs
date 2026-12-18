@@ -1,26 +1,20 @@
 use crate::{
     crypto::{Jwk, SigningAlgorithm, random_hex, sha256_bytes_b64},
     error::{Error, ProtocolError},
+    http::{HttpHeaders, HttpRequest, HttpResponse},
     interaction::extract_session_id_from_headers,
     server::ServerState,
     stores::select_signing_key,
-    util::{
-        append_query_param, b64_decode, b64_encode, html_escape, now_unix, parse_form_urlencoded,
-    },
+    util::{append_query_param, b64_decode, b64_encode, html_escape, now_unix, url_encode},
 };
-use axum::{
-    extract::{RawQuery, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{Html, IntoResponse, Redirect, Response},
-};
-use std::{str::FromStr, sync::Arc};
+use std::str::FromStr;
 
 /// Returns SAML 2.0 IdP metadata XML (`GET /saml/metadata`).
 pub(crate) async fn metadata(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-) -> Result<Response, ProtocolError> {
-    let base_url = state.resolve_base_url(&headers);
+    state: &ServerState,
+    req: &HttpRequest,
+) -> Result<HttpResponse, ProtocolError> {
+    let base_url = state.resolve_base_url(&req.headers);
     let issuer = state.resolve_issuer(&base_url);
     let sso_url = format!("{base_url}/saml/sso");
     let keys = state
@@ -47,38 +41,29 @@ pub(crate) async fn metadata(
         sso = html_escape(&sso_url),
     );
 
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/samlmetadata+xml; charset=utf-8"),
-    );
-    Ok((StatusCode::OK, resp_headers, xml).into_response())
+    let mut resp_headers = HttpHeaders::new();
+    resp_headers.insert("Content-Type", "application/samlmetadata+xml; charset=utf-8");
+    Ok(HttpResponse {
+        status: 200,
+        headers: resp_headers,
+        body: xml.into_bytes(),
+    })
 }
 
-pub(crate) async fn sso_get(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    RawQuery(raw_query): RawQuery,
-) -> Response {
-    let q = parse_form_urlencoded(raw_query.as_deref().unwrap_or(""));
-    process_sso(state, headers, q).await
+pub(crate) async fn sso_get(state: &ServerState, req: &HttpRequest) -> HttpResponse {
+    process_sso(state, &req.headers, req.query_params()).await
 }
 
-pub(crate) async fn sso_post(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
-    let form = parse_form_urlencoded(&body);
-    process_sso(state, headers, form).await
+pub(crate) async fn sso_post(state: &ServerState, req: &HttpRequest) -> HttpResponse {
+    process_sso(state, &req.headers, req.form_params()).await
 }
 
 async fn process_sso(
-    state: Arc<ServerState>,
-    headers: HeaderMap,
+    state: &ServerState,
+    headers: &HttpHeaders,
     params: std::collections::HashMap<String, String>,
-) -> Response {
-    let base_url = state.resolve_base_url(&headers);
+) -> HttpResponse {
+    let base_url = state.resolve_base_url(headers);
     let issuer = state.resolve_issuer(&base_url);
 
     let sp_entity_id = params
@@ -93,14 +78,15 @@ async fn process_sso(
         .find(|s| s.entity_id == sp_entity_id)
         .cloned()
     else {
-        return ProtocolError::unauthorized_client("unknown SAML Service Provider").into_response();
+        return ProtocolError::unauthorized_client("unknown SAML Service Provider")
+            .into_http_response();
     };
 
     let now = now_unix();
-    let Some(session) = extract_session_id_from_headers(&headers, &state.options.session_cookie_name)
+    let Some(session) = extract_session_id_from_headers(headers, &state.options.session_cookie_name)
         .and_then(|sid| state.sessions.get(&sid, now))
     else {
-        let mut return_url = format!("{base_url}/saml/sso?sp_entity_id={}", crate::util::url_encode(&sp.entity_id));
+        let mut return_url = format!("{base_url}/saml/sso?sp_entity_id={}", url_encode(&sp.entity_id));
         if let Some(rs) = params.get("RelayState") {
             return_url = append_query_param(&return_url, "RelayState", rs);
         }
@@ -109,12 +95,12 @@ async fn process_sso(
             &state.options.user_interaction.login_return_url_parameter,
             &return_url,
         );
-        return Redirect::to(&login_url).into_response();
+        return HttpResponse::redirect(login_url);
     };
 
     let key = match select_signing_key(state.signing_keys.as_ref(), &[]).await {
         Ok(k) => k,
-        Err(e) => return e.into_response(),
+        Err(e) => return e.into_http_response(),
     };
 
     let assertion_id = format!("_id{}", random_hex(16));
@@ -132,7 +118,7 @@ async fn process_sso(
     }
 
     let unsigned_assertion = format!(
-        r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{id}" IssueInstant="{now}" Version="2.0"><saml:Issuer>{iss}</saml:Issuer><saml:Subject><saml:NameID Format="{nif}">{sub}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="{exp}" Recipient="{acs}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="{now}" NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>{aud}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{auth_time}" SessionIndex="{sid}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement>{attrs}</saml:AttributeStatement></saml:Assertion>"#,
+        r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{id}" IssueInstant="{now}" Version="2.0"><saml:Issuer>{iss}</saml:Issuer><saml:Subject><saml:NameID Format="{nif}">{sub}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="{exp}" Recipient="{acs}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="{now}" NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>{aud}</saml:AudienceRestriction></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{auth_time}" SessionIndex="{sid}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement>{attrs}</saml:AttributeStatement></saml:Assertion>"#,
         id = html_escape(&assertion_id),
         iss = html_escape(&issuer),
         nif = html_escape(&sp.name_id_format),
@@ -153,7 +139,7 @@ async fn process_sso(
     );
     let sig_bytes = match key.sign_raw(signed_info.as_bytes()) {
         Ok(s) => s,
-        Err(e) => return e.into_response(),
+        Err(e) => return e.into_http_response(),
     };
     let sig_b64 = b64_encode(&sig_bytes);
     let signature_xml = format!(
@@ -195,13 +181,16 @@ async fn process_sso(
         resp = html_escape(&encoded_resp),
     );
 
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store, no-cache"));
-    (resp_headers, Html(html)).into_response()
+    let mut resp_headers = HttpHeaders::new();
+    resp_headers.insert("Cache-Control", "no-store, no-cache");
+    resp_headers.insert("Content-Type", "text/html; charset=utf-8");
+    HttpResponse {
+        status: 200,
+        headers: resp_headers,
+        body: html.into_bytes(),
+    }
 }
 
-/// Cryptographically verifies a Base64-encoded SAML 2.0 Response's enveloped `<ds:Signature>`
-/// and assertion digest, returning the verified assertion XML and `<saml:NameID>` subject.
 pub fn verify_saml_response(saml_response_b64: &str, jwk: &Jwk) -> Result<(String, String), Error> {
     let xml_bytes = b64_decode(saml_response_b64)?;
     let xml = String::from_utf8(xml_bytes)

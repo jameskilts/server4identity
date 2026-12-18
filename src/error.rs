@@ -1,8 +1,4 @@
-use crate::util::json_response;
-use axum::{
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-};
+use crate::http::{HttpHeaders, HttpResponse};
 use serde::Serialize;
 use std::{borrow::Cow, fmt};
 
@@ -44,7 +40,7 @@ impl From<ProtocolError> for Error {
 
 #[derive(Debug, Clone)]
 pub struct ProtocolError {
-    pub status: StatusCode,
+    pub status: u16,
     pub error: Cow<'static, str>,
     pub description: Option<String>,
     pub www_authenticate: Option<String>,
@@ -72,7 +68,7 @@ struct ErrorBody<'a> {
 
 impl ProtocolError {
     pub fn new(
-        status: StatusCode,
+        status: u16,
         error: impl Into<Cow<'static, str>>,
         description: impl Into<Option<String>>,
     ) -> Self {
@@ -86,52 +82,52 @@ impl ProtocolError {
     }
 
     pub fn invalid_request(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_request", Some(desc.into()))
+        Self::new(400, "invalid_request", Some(desc.into()))
     }
 
     pub fn invalid_client(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_client", Some(desc.into()))
+        Self::new(400, "invalid_client", Some(desc.into()))
     }
 
     pub fn invalid_grant(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_grant", Some(desc.into()))
+        Self::new(400, "invalid_grant", Some(desc.into()))
     }
 
     pub fn unauthorized_client(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "unauthorized_client", Some(desc.into()))
+        Self::new(400, "unauthorized_client", Some(desc.into()))
     }
 
     pub fn unsupported_grant_type(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "unsupported_grant_type", Some(desc.into()))
+        Self::new(400, "unsupported_grant_type", Some(desc.into()))
     }
 
     pub fn invalid_scope(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_scope", Some(desc.into()))
+        Self::new(400, "invalid_scope", Some(desc.into()))
     }
 
     pub fn unsupported_response_type(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "unsupported_response_type", Some(desc.into()))
+        Self::new(400, "unsupported_response_type", Some(desc.into()))
     }
 
     pub fn access_denied(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "access_denied", Some(desc.into()))
+        Self::new(400, "access_denied", Some(desc.into()))
     }
 
     pub fn login_required(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "login_required", Some(desc.into()))
+        Self::new(400, "login_required", Some(desc.into()))
     }
 
     pub fn consent_required(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "consent_required", Some(desc.into()))
+        Self::new(400, "consent_required", Some(desc.into()))
     }
 
     pub fn interaction_required(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "interaction_required", Some(desc.into()))
+        Self::new(400, "interaction_required", Some(desc.into()))
     }
 
     pub fn authorization_pending() -> Self {
         Self::new(
-            StatusCode::BAD_REQUEST,
+            400,
             "authorization_pending",
             Some("Authorization is still pending.".into()),
         )
@@ -139,56 +135,54 @@ impl ProtocolError {
 
     pub fn slow_down() -> Self {
         Self::new(
-            StatusCode::BAD_REQUEST,
+            400,
             "slow_down",
             Some("Polling too frequently; slow down.".into()),
         )
     }
 
     pub fn expired_token(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "expired_token", Some(desc.into()))
+        Self::new(400, "expired_token", Some(desc.into()))
     }
 
     pub fn unsupported_token_type(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "unsupported_token_type", Some(desc.into()))
+        Self::new(400, "unsupported_token_type", Some(desc.into()))
     }
 
     pub fn invalid_target(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_target", Some(desc.into()))
+        Self::new(400, "invalid_target", Some(desc.into()))
     }
 
     pub fn invalid_dpop_proof(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_dpop_proof", Some(desc.into()))
+        Self::new(400, "invalid_dpop_proof", Some(desc.into()))
     }
 
     pub fn use_dpop_nonce(nonce: impl Into<String>) -> Self {
-        let n = nonce.into();
         Self {
-            status: StatusCode::BAD_REQUEST,
+            status: 400,
             error: Cow::Borrowed("use_dpop_nonce"),
             description: Some("DPoP nonce required or expired.".into()),
             www_authenticate: None,
-            dpop_nonce: Some(n),
+            dpop_nonce: Some(nonce.into()),
         }
     }
 
     pub fn use_dpop_nonce_resource(nonce: impl Into<String>) -> Self {
-        let n = nonce.into();
         Self {
-            status: StatusCode::UNAUTHORIZED,
+            status: 401,
             error: Cow::Borrowed("use_dpop_nonce"),
             description: Some("DPoP nonce required or expired.".into()),
             www_authenticate: Some(r#"DPoP error="use_dpop_nonce""#.into()),
-            dpop_nonce: Some(n),
+            dpop_nonce: Some(nonce.into()),
         }
     }
 
     pub fn invalid_request_object(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_request_object", Some(desc.into()))
+        Self::new(400, "invalid_request_object", Some(desc.into()))
     }
 
     pub fn invalid_request_uri(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_request_uri", Some(desc.into()))
+        Self::new(400, "invalid_request_uri", Some(desc.into()))
     }
 
     pub fn invalid_token(desc: impl Into<String>) -> Self {
@@ -198,7 +192,7 @@ impl ProtocolError {
             d.replace('"', "'")
         );
         Self {
-            status: StatusCode::UNAUTHORIZED,
+            status: 401,
             error: Cow::Borrowed("invalid_token"),
             description: Some(d),
             www_authenticate: Some(www),
@@ -213,7 +207,7 @@ impl ProtocolError {
             d.replace('"', "'")
         );
         Self {
-            status: StatusCode::UNAUTHORIZED,
+            status: 401,
             error: Cow::Borrowed("invalid_token"),
             description: Some(d),
             www_authenticate: Some(www),
@@ -225,7 +219,7 @@ impl ProtocolError {
         let s = scope.into();
         let www = format!(r#"Bearer error="insufficient_scope", scope="{}""#, s.replace('"', "'"));
         Self {
-            status: StatusCode::FORBIDDEN,
+            status: 403,
             error: Cow::Borrowed("insufficient_scope"),
             description: Some(format!("Insufficient scope: {s}")),
             www_authenticate: Some(www),
@@ -234,7 +228,7 @@ impl ProtocolError {
     }
 
     pub fn server_error(desc: impl Into<String>) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", Some(desc.into()))
+        Self::new(500, "server_error", Some(desc.into()))
     }
 
     pub fn with_www_authenticate(mut self, header_val: impl Into<String>) -> Self {
@@ -242,45 +236,34 @@ impl ProtocolError {
         self
     }
 
-    pub fn with_status(mut self, status: StatusCode) -> Self {
+    pub fn with_status(mut self, status: u16) -> Self {
         self.status = status;
         self
     }
-}
 
-impl IntoResponse for ProtocolError {
-    fn into_response(self) -> Response {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-        if let Some(www) = &self.www_authenticate
-            && let Ok(val) = HeaderValue::from_str(www)
-        {
-            headers.insert(header::WWW_AUTHENTICATE, val);
+    pub fn into_http_response(self) -> HttpResponse {
+        let mut headers = HttpHeaders::new();
+        headers.insert("Cache-Control", "no-store");
+        headers.insert("Pragma", "no-cache");
+        if let Some(www) = &self.www_authenticate {
+            headers.insert("WWW-Authenticate", www.clone());
         }
-        if let Some(nonce) = &self.dpop_nonce
-            && let Ok(val) = HeaderValue::from_str(nonce)
-        {
-            headers.insert(
-                axum::http::header::HeaderName::from_static("dpop-nonce"),
-                val,
-            );
+        if let Some(nonce) = &self.dpop_nonce {
+            headers.insert("DPoP-Nonce", nonce.clone());
         }
-
         let body = ErrorBody {
             error: &self.error,
             error_description: self.description.as_deref(),
         };
-
-        json_response(self.status, headers, &body)
+        HttpResponse::json(self.status, headers, &body)
     }
 }
 
-impl IntoResponse for Error {
-    fn into_response(self) -> Response {
+impl Error {
+    pub fn into_http_response(self) -> HttpResponse {
         match self {
-            Error::Protocol(p) => p.into_response(),
-            other => ProtocolError::server_error(other.to_string()).into_response(),
+            Error::Protocol(p) => p.into_http_response(),
+            other => ProtocolError::server_error(other.to_string()).into_http_response(),
         }
     }
 }

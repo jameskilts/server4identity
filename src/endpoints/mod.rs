@@ -3,131 +3,15 @@ pub mod aux;
 pub mod discovery;
 pub mod token;
 
-use crate::server::ServerState;
-use axum::{
-    Router,
-    body::Body,
-    extract::State,
-    http::{HeaderValue, Method, Request, StatusCode, header},
-    middleware::{self, Next},
-    response::Response,
-    routing::{get, post},
+use crate::{
+    http::{HttpHeaders, HttpMethod, HttpRequest, HttpResponse},
+    server::ServerState,
 };
 use std::sync::Arc;
 
-pub fn build_router(state: Arc<ServerState>) -> Router {
-    let eps = &state.options.endpoints;
-    let mut router = Router::new();
-
-    if eps.enable_discovery {
-        router = router
-            .route(
-                "/.well-known/openid-configuration",
-                get(discovery::discovery_configuration),
-            )
-            .route(
-                "/.well-known/openid-configuration/jwks",
-                get(discovery::jwks),
-            );
-    }
-    if eps.enable_authorize {
-        router = router
-            .route(
-                "/connect/authorize",
-                get(authorize::authorize_get).post(authorize::authorize_post),
-            )
-            .route(
-                "/connect/authorize/callback",
-                get(authorize::authorize_callback),
-            );
-    }
-    if eps.enable_par {
-        router = router.route("/connect/par", post(authorize::pushed_authorization));
-    }
-    if eps.enable_token {
-        router = router.route("/connect/token", post(token::token));
-    }
-    if eps.enable_userinfo {
-        router = router.route(
-            "/connect/userinfo",
-            get(aux::userinfo_get).post(aux::userinfo_post),
-        );
-    }
-    if eps.enable_introspection {
-        router = router.route("/connect/introspect", post(aux::introspect));
-    }
-    if eps.enable_revocation {
-        router = router.route("/connect/revocation", post(aux::revocation));
-    }
-    if eps.enable_device_authorization {
-        router = router.route(
-            "/connect/deviceauthorization",
-            post(aux::device_authorization),
-        );
-    }
-    if eps.enable_ciba {
-        router = router.route("/connect/ciba", post(aux::ciba_backchannel_auth));
-    }
-    if eps.enable_end_session {
-        router = router
-            .route(
-                "/connect/endsession",
-                get(aux::end_session_get).post(aux::end_session_post),
-            )
-            .route(
-                "/connect/endsession/callback",
-                get(aux::end_session_callback),
-            );
-    }
-    if eps.enable_check_session {
-        router = router.route("/connect/checksession", get(aux::check_session));
-    }
-
-    if state.user_store.is_some() && state.options.endpoints.enable_scim {
-        router = router
-            .route(
-                "/scim/v2/ServiceProviderConfig",
-                get(crate::scim::service_provider_config),
-            )
-            .route("/scim/v2/Schemas", get(crate::scim::schemas))
-            .route(
-                "/scim/v2/Users",
-                get(crate::scim::list_users).post(crate::scim::create_user),
-            )
-            .route(
-                "/scim/v2/Users/{id}",
-                get(crate::scim::get_user)
-                    .put(crate::scim::replace_user)
-                    .patch(crate::scim::patch_user)
-                    .delete(crate::scim::delete_user),
-            );
-    }
-
-    if !state.saml_service_providers.is_empty() && state.options.endpoints.enable_saml {
-        router = router
-            .route("/saml/metadata", get(crate::saml::metadata))
-            .route(
-                "/saml/sso",
-                get(crate::saml::sso_get).post(crate::saml::sso_post),
-            );
-    }
-
-    router
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            cors_middleware,
-        ))
-        .with_state(state)
-}
-
-async fn cors_middleware(
-    State(state): State<Arc<ServerState>>,
-    req: Request<Body>,
-    next: Next,
-) -> Response {
-    let path = req.uri().path();
+pub(crate) async fn dispatch(state: Arc<ServerState>, req: HttpRequest) -> HttpResponse {
     let is_cors_path = matches!(
-        path,
+        req.path.as_str(),
         "/.well-known/openid-configuration"
             | "/.well-known/openid-configuration/jwks"
             | "/connect/token"
@@ -135,52 +19,181 @@ async fn cors_middleware(
             | "/connect/revocation"
     );
 
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-
-    let allowed = match (&origin, is_cors_path) {
-        (Some(orig), true) => state
-            .cors
-            .is_origin_allowed(orig)
-            .await
-            .unwrap_or(false),
+    let origin = req.header("origin").map(str::to_owned);
+    let cors_allowed = match (&origin, is_cors_path) {
+        (Some(orig), true) => state.cors.is_origin_allowed(orig).await.unwrap_or(false),
         _ => false,
     };
 
-    if req.method() == Method::OPTIONS && is_cors_path {
-        let mut resp = Response::new(Body::empty());
-        *resp.status_mut() = StatusCode::NO_CONTENT;
-        if allowed && let Some(orig) = origin {
-            apply_cors_headers(resp.headers_mut(), &orig);
+    if req.method == HttpMethod::Options && is_cors_path {
+        let mut resp = HttpResponse::empty(204);
+        if cors_allowed && let Some(orig) = origin {
+            apply_cors_headers(&mut resp.headers, &orig);
         }
         return resp;
     }
 
-    let mut resp = next.run(req).await;
-    if allowed && let Some(orig) = origin {
-        apply_cors_headers(resp.headers_mut(), &orig);
+    let mut resp = dispatch_route(state, &req).await;
+    if cors_allowed && let Some(orig) = origin {
+        apply_cors_headers(&mut resp.headers, &orig);
     }
     resp
 }
 
-fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: &str) {
-    if let Ok(val) = HeaderValue::from_str(origin) {
-        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+async fn dispatch_route(state: Arc<ServerState>, req: &HttpRequest) -> HttpResponse {
+    let eps = &state.options.endpoints;
+    let path = req.path.as_str();
+    let method = &req.method;
+
+    match path {
+        "/.well-known/openid-configuration" if eps.enable_discovery => match method {
+            HttpMethod::Get => discovery::discovery_configuration(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/.well-known/openid-configuration/jwks" if eps.enable_discovery => match method {
+            HttpMethod::Get => discovery::jwks(&state)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/authorize" if eps.enable_authorize => match method {
+            HttpMethod::Get => authorize::authorize_get(&state, req).await,
+            HttpMethod::Post => authorize::authorize_post(&state, req).await,
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/authorize/callback" if eps.enable_authorize => match method {
+            HttpMethod::Get => authorize::authorize_callback(&state, req).await,
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/par" if eps.enable_par => match method {
+            HttpMethod::Post => authorize::pushed_authorization(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/token" if eps.enable_token => match method {
+            HttpMethod::Post => token::token(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/userinfo" if eps.enable_userinfo => match method {
+            HttpMethod::Get => aux::userinfo_get(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            HttpMethod::Post => aux::userinfo_post(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/introspect" if eps.enable_introspection => match method {
+            HttpMethod::Post => aux::introspect(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/revocation" if eps.enable_revocation => match method {
+            HttpMethod::Post => aux::revocation(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/deviceauthorization" if eps.enable_device_authorization => match method {
+            HttpMethod::Post => aux::device_authorization(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/ciba" if eps.enable_ciba => match method {
+            HttpMethod::Post => aux::ciba_backchannel_auth(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/endsession" if eps.enable_end_session => match method {
+            HttpMethod::Get => aux::end_session_get(Arc::clone(&state), req).await,
+            HttpMethod::Post => aux::end_session_post(Arc::clone(&state), req).await,
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/endsession/callback" if eps.enable_end_session => match method {
+            HttpMethod::Get => aux::end_session_callback(&state, req).await,
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/connect/checksession" if eps.enable_check_session => match method {
+            HttpMethod::Get => aux::check_session(&state),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/scim/v2/ServiceProviderConfig"
+            if state.user_store.is_some() && eps.enable_scim =>
+        {
+            match method {
+                HttpMethod::Get => crate::scim::service_provider_config(),
+                _ => HttpResponse::method_not_allowed(),
+            }
+        }
+        "/scim/v2/Schemas" if state.user_store.is_some() && eps.enable_scim => match method {
+            HttpMethod::Get => crate::scim::schemas(),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        "/scim/v2/Users" if state.user_store.is_some() && eps.enable_scim => match method {
+            HttpMethod::Get => crate::scim::list_users(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            HttpMethod::Post => crate::scim::create_user(&state, req)
+                .await
+                .unwrap_or_else(|e| e.into_http_response()),
+            _ => HttpResponse::method_not_allowed(),
+        },
+        _ if path.starts_with("/scim/v2/Users/")
+            && state.user_store.is_some()
+            && eps.enable_scim =>
+        {
+            let id = &path["/scim/v2/Users/".len()..];
+            if id.is_empty() || id.contains('/') {
+                return HttpResponse::not_found();
+            }
+            match method {
+                HttpMethod::Get => crate::scim::get_user(&state, req, id)
+                    .await
+                    .unwrap_or_else(|e| e.into_http_response()),
+                HttpMethod::Put => crate::scim::replace_user(&state, req, id)
+                    .await
+                    .unwrap_or_else(|e| e.into_http_response()),
+                HttpMethod::Patch => crate::scim::patch_user(&state, req, id)
+                    .await
+                    .unwrap_or_else(|e| e.into_http_response()),
+                HttpMethod::Delete => crate::scim::delete_user(&state, req, id)
+                    .await
+                    .unwrap_or_else(|e| e.into_http_response()),
+                _ => HttpResponse::method_not_allowed(),
+            }
+        }
+        "/saml/metadata" if !state.saml_service_providers.is_empty() && eps.enable_saml => {
+            match method {
+                HttpMethod::Get => crate::saml::metadata(&state, req)
+                    .await
+                    .unwrap_or_else(|e| e.into_http_response()),
+                _ => HttpResponse::method_not_allowed(),
+            }
+        }
+        "/saml/sso" if !state.saml_service_providers.is_empty() && eps.enable_saml => match method {
+            HttpMethod::Get => crate::saml::sso_get(&state, req).await,
+            HttpMethod::Post => crate::saml::sso_post(&state, req).await,
+            _ => HttpResponse::method_not_allowed(),
+        },
+        _ => HttpResponse::not_found(),
     }
+}
+
+fn apply_cors_headers(headers: &mut HttpHeaders, origin: &str) {
+    headers.insert("Access-Control-Allow-Origin", origin);
+    headers.insert("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     headers.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type, DPoP",
     );
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, DPoP"),
-    );
-    headers.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("DPoP-Nonce"),
-    );
-    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    headers.insert("Access-Control-Expose-Headers", "DPoP-Nonce");
+    headers.insert("Vary", "Origin");
 }

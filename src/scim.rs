@@ -1,22 +1,16 @@
 use crate::{
     error::ProtocolError,
+    http::{HttpHeaders, HttpRequest, HttpResponse},
     models::{ScimPatchRequest, ScimUser},
     server::ServerState,
     tokens::validate_presented_access_token,
-    util::{parse_form_urlencoded, scim_json_response},
     validation::extract_access_token_and_scheme,
 };
-use axum::{
-    extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode},
-    response::Response,
-};
 use serde_json::json;
-use std::sync::Arc;
 
 async fn authorize_scim(
     state: &ServerState,
-    headers: &HeaderMap,
+    headers: &HttpHeaders,
     method: &str,
     path: &str,
 ) -> Result<(), ProtocolError> {
@@ -47,9 +41,9 @@ async fn authorize_scim(
     Ok(())
 }
 
-pub(crate) async fn service_provider_config() -> Response {
-    scim_json_response(
-        StatusCode::OK,
+pub(crate) fn service_provider_config() -> HttpResponse {
+    HttpResponse::scim_json(
+        200,
         &json!({
             "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
             "patch": { "supported": true },
@@ -67,9 +61,9 @@ pub(crate) async fn service_provider_config() -> Response {
     )
 }
 
-pub(crate) async fn schemas() -> Response {
-    scim_json_response(
-        StatusCode::OK,
+pub(crate) fn schemas() -> HttpResponse {
+    HttpResponse::scim_json(
+        200,
         &json!({
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
             "totalResults": 1,
@@ -83,25 +77,24 @@ pub(crate) async fn schemas() -> Response {
 }
 
 pub(crate) async fn list_users(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    RawQuery(raw_query): RawQuery,
-) -> Result<Response, ProtocolError> {
-    authorize_scim(&state, &headers, "GET", "/scim/v2/Users").await?;
+    state: &ServerState,
+    req: &HttpRequest,
+) -> Result<HttpResponse, ProtocolError> {
+    authorize_scim(state, &req.headers, "GET", "/scim/v2/Users").await?;
     let store = state
         .user_store
         .as_ref()
         .ok_or_else(|| ProtocolError::server_error("SCIM user store is not configured"))?;
 
-    let q = parse_form_urlencoded(raw_query.as_deref().unwrap_or(""));
+    let q = req.query_params();
     let filter_username = q.get("filter").and_then(|f| parse_scim_username_eq(f));
     let users = store
         .list_users(filter_username.as_deref())
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?;
 
-    Ok(scim_json_response(
-        StatusCode::OK,
+    Ok(HttpResponse::scim_json(
+        200,
         &json!({
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
             "totalResults": users.len(),
@@ -113,22 +106,21 @@ pub(crate) async fn list_users(
 }
 
 pub(crate) async fn create_user(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Result<Response, ProtocolError> {
-    authorize_scim(&state, &headers, "POST", "/scim/v2/Users").await?;
+    state: &ServerState,
+    req: &HttpRequest,
+) -> Result<HttpResponse, ProtocolError> {
+    authorize_scim(state, &req.headers, "POST", "/scim/v2/Users").await?;
     let store = state
         .user_store
         .as_ref()
         .ok_or_else(|| ProtocolError::server_error("SCIM user store is not configured"))?;
-    let user: ScimUser = serde_json::from_str(&body)
+    let user: ScimUser = serde_json::from_slice(&req.body)
         .map_err(|e| ProtocolError::invalid_request(format!("invalid SCIM User JSON: {e}")))?;
 
     match store.create_user(user).await {
-        Ok(created) => Ok(scim_json_response(StatusCode::CREATED, &created)),
-        Err(e) => Ok(scim_json_response(
-            StatusCode::CONFLICT,
+        Ok(created) => Ok(HttpResponse::scim_json(201, &created)),
+        Err(e) => Ok(HttpResponse::scim_json(
+            409,
             &json!({
                 "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
                 "detail": e.to_string(),
@@ -139,98 +131,105 @@ pub(crate) async fn create_user(
 }
 
 pub(crate) async fn get_user(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, ProtocolError> {
-    authorize_scim(&state, &headers, "GET", &format!("/scim/v2/Users/{id}")).await?;
+    state: &ServerState,
+    req: &HttpRequest,
+    id: &str,
+) -> Result<HttpResponse, ProtocolError> {
+    authorize_scim(state, &req.headers, "GET", &format!("/scim/v2/Users/{id}")).await?;
     let store = state
         .user_store
         .as_ref()
         .ok_or_else(|| ProtocolError::server_error("SCIM user store is not configured"))?;
     match store
-        .get_user(&id)
+        .get_user(id)
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?
     {
-        Some(u) => Ok(scim_json_response(StatusCode::OK, &u)),
-        None => Ok(scim_not_found(&id)),
+        Some(u) => Ok(HttpResponse::scim_json(200, &u)),
+        None => Ok(scim_not_found(id)),
     }
 }
 
 pub(crate) async fn replace_user(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: String,
-) -> Result<Response, ProtocolError> {
-    authorize_scim(&state, &headers, "PUT", &format!("/scim/v2/Users/{id}")).await?;
+    state: &ServerState,
+    req: &HttpRequest,
+    id: &str,
+) -> Result<HttpResponse, ProtocolError> {
+    authorize_scim(state, &req.headers, "PUT", &format!("/scim/v2/Users/{id}")).await?;
     let store = state
         .user_store
         .as_ref()
         .ok_or_else(|| ProtocolError::server_error("SCIM user store is not configured"))?;
-    let user: ScimUser = serde_json::from_str(&body)
+    let user: ScimUser = serde_json::from_slice(&req.body)
         .map_err(|e| ProtocolError::invalid_request(format!("invalid SCIM User JSON: {e}")))?;
     match store
-        .replace_user(&id, user)
+        .replace_user(id, user)
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?
     {
-        Some(u) => Ok(scim_json_response(StatusCode::OK, &u)),
-        None => Ok(scim_not_found(&id)),
+        Some(u) => Ok(HttpResponse::scim_json(200, &u)),
+        None => Ok(scim_not_found(id)),
     }
 }
 
 pub(crate) async fn patch_user(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: String,
-) -> Result<Response, ProtocolError> {
-    authorize_scim(&state, &headers, "PATCH", &format!("/scim/v2/Users/{id}")).await?;
+    state: &ServerState,
+    req: &HttpRequest,
+    id: &str,
+) -> Result<HttpResponse, ProtocolError> {
+    authorize_scim(
+        state,
+        &req.headers,
+        "PATCH",
+        &format!("/scim/v2/Users/{id}"),
+    )
+    .await?;
     let store = state
         .user_store
         .as_ref()
         .ok_or_else(|| ProtocolError::server_error("SCIM user store is not configured"))?;
-    let patch: ScimPatchRequest = serde_json::from_str(&body)
+    let patch: ScimPatchRequest = serde_json::from_slice(&req.body)
         .map_err(|e| ProtocolError::invalid_request(format!("invalid SCIM PatchOp JSON: {e}")))?;
     match store
-        .patch_user(&id, patch)
+        .patch_user(id, patch)
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?
     {
-        Some(u) => Ok(scim_json_response(StatusCode::OK, &u)),
-        None => Ok(scim_not_found(&id)),
+        Some(u) => Ok(HttpResponse::scim_json(200, &u)),
+        None => Ok(scim_not_found(id)),
     }
 }
 
 pub(crate) async fn delete_user(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, ProtocolError> {
-    authorize_scim(&state, &headers, "DELETE", &format!("/scim/v2/Users/{id}")).await?;
+    state: &ServerState,
+    req: &HttpRequest,
+    id: &str,
+) -> Result<HttpResponse, ProtocolError> {
+    authorize_scim(
+        state,
+        &req.headers,
+        "DELETE",
+        &format!("/scim/v2/Users/{id}"),
+    )
+    .await?;
     let store = state
         .user_store
         .as_ref()
         .ok_or_else(|| ProtocolError::server_error("SCIM user store is not configured"))?;
     let deleted = store
-        .delete_user(&id)
+        .delete_user(id)
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?;
     if deleted {
-        Ok(Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .body(axum::body::Body::empty())
-            .unwrap())
+        Ok(HttpResponse::empty(204))
     } else {
-        Ok(scim_not_found(&id))
+        Ok(scim_not_found(id))
     }
 }
 
-fn scim_not_found(id: &str) -> Response {
-    scim_json_response(
-        StatusCode::NOT_FOUND,
+fn scim_not_found(id: &str) -> HttpResponse {
+    HttpResponse::scim_json(
+        404,
         &json!({
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
             "detail": format!("User {id} not found"),

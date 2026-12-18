@@ -7,11 +7,21 @@ license = "Apache-2.0"
 
 [features]
 default = []
+axum = ["dep:axum", "dep:tokio"]
 fips = ["aws-lc-rs/fips"]
 
 [dependencies]
 aws-lc-rs = "1"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"], optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"], optional = true }
+
+[[example]]
+name = "quickstart"
+path = "examples/quickstart.rs"
+
+[[example]]
+name = "quickstart_axum"
+path = "examples/quickstart_axum.rs"
+required-features = ["axum"]

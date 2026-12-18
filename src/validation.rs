@@ -1,11 +1,14 @@
 use crate::{
     crypto::{Jwk, SigningAlgorithm, decode_jwt_header_unverified, sha256_base64url},
     error::ProtocolError,
+    http::HttpHeaders,
     models::{Client, DPoPProofInfo, GrantType, Resources, SecretKind},
     stores::{ClientStore, DpopReplayCache, ResourceStore},
-    util::{b64_decode, b64url_decode, is_valid_absolute_uri_no_fragment, now_unix, strip_query_and_fragment, url_decode},
+    util::{
+        b64_decode, b64url_decode, is_valid_absolute_uri_no_fragment, now_unix,
+        strip_query_and_fragment, url_decode,
+    },
 };
-use axum::http::{HeaderMap, header};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -106,7 +109,7 @@ pub fn parse_response_type(raw: &str) -> Option<ParsedResponseType> {
 
 /// Extracts and validates client credentials via Basic auth, POST form, or `private_key_jwt` (RFC 7523).
 pub async fn authenticate_client(
-    headers: &HeaderMap,
+    headers: &HttpHeaders,
     form: &HashMap<String, String>,
     clients: &dyn ClientStore,
     expected_audience_uris: &[String],
@@ -254,7 +257,7 @@ pub async fn authenticate_client(
 }
 
 pub async fn authenticate_api_resource(
-    headers: &HeaderMap,
+    headers: &HttpHeaders,
     form: &HashMap<String, String>,
     resources: &dyn ResourceStore,
 ) -> Result<crate::models::ApiResource, ProtocolError> {
@@ -289,13 +292,10 @@ pub async fn authenticate_api_resource(
     Ok(api)
 }
 
-fn parse_basic_auth(headers: &HeaderMap) -> Result<Option<(String, String)>, ProtocolError> {
-    let Some(raw_val) = headers.get(header::AUTHORIZATION) else {
+fn parse_basic_auth(headers: &HttpHeaders) -> Result<Option<(String, String)>, ProtocolError> {
+    let Some(val) = headers.get("authorization") else {
         return Ok(None);
     };
-    let val = raw_val
-        .to_str()
-        .map_err(|_| ProtocolError::invalid_client("invalid Authorization header"))?;
     let Some(b64) = val
         .strip_prefix("Basic ")
         .or_else(|| val.strip_prefix("basic "))
@@ -469,7 +469,7 @@ pub async fn validate_resource_indicators(
 /// Validates an RFC 9449 DPoP proof JWT from the `DPoP` HTTP header.
 #[allow(clippy::too_many_arguments)]
 pub fn validate_dpop_proof(
-    headers: &HeaderMap,
+    headers: &HttpHeaders,
     expected_htm: &str,
     expected_htu: &str,
     access_token_for_ath: Option<&str>,
@@ -478,7 +478,7 @@ pub fn validate_dpop_proof(
     replay_cache: &DpopReplayCache,
     clock_skew_seconds: i64,
 ) -> Result<Option<DPoPProofInfo>, ProtocolError> {
-    let values: Vec<_> = headers.get_all("dpop").iter().collect();
+    let values: Vec<&str> = headers.get_all("dpop").collect();
     if values.is_empty() {
         return Ok(None);
     }
@@ -487,10 +487,7 @@ pub fn validate_dpop_proof(
             "multiple DPoP headers are not allowed",
         ));
     }
-    let proof_jwt = values[0]
-        .to_str()
-        .map_err(|_| ProtocolError::invalid_dpop_proof("invalid DPoP header encoding"))?
-        .trim();
+    let proof_jwt = values[0].trim();
 
     let hdr = decode_jwt_header_unverified(proof_jwt)
         .map_err(|e| ProtocolError::invalid_dpop_proof(e.to_string()))?;
@@ -683,13 +680,10 @@ pub fn validate_jar_request_object(
 }
 
 pub fn extract_access_token_and_scheme(
-    headers: &HeaderMap,
+    headers: &HttpHeaders,
     form: Option<&HashMap<String, String>>,
 ) -> Result<(TokenScheme, String), ProtocolError> {
-    if let Some(auth) = headers.get(header::AUTHORIZATION) {
-        let s = auth
-            .to_str()
-            .map_err(|_| ProtocolError::invalid_token("invalid Authorization header"))?;
+    if let Some(s) = headers.get("authorization") {
         if let Some(tok) = s.strip_prefix("DPoP ").or_else(|| s.strip_prefix("dpop ")) {
             let trimmed = tok.trim();
             if !trimmed.is_empty() {
@@ -713,7 +707,7 @@ pub fn extract_access_token_and_scheme(
 }
 
 pub fn extract_bearer_token(
-    headers: &HeaderMap,
+    headers: &HttpHeaders,
     form: Option<&HashMap<String, String>>,
 ) -> Result<String, ProtocolError> {
     extract_access_token_and_scheme(headers, form).map(|(_, t)| t)

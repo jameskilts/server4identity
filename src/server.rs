@@ -1,7 +1,8 @@
 use crate::{
     crypto::{SigningAlgorithm, SigningKey},
-    endpoints::build_router,
+    endpoints::dispatch,
     error::{Error, ProtocolError},
+    http::{BuiltInServer, HttpApp, HttpHeaders, HttpRequest, HttpResponse},
     interaction::{
         DEFAULT_SESSION_COOKIE_NAME, DEFAULT_SESSION_STATE_COOKIE_NAME, InteractionService,
         SessionManagementService,
@@ -16,12 +17,9 @@ use crate::{
         ServerSideSessionStore, SigningKeyStore, UserStore,
     },
     tokens::{TokenValidationResult, create_logout_token, validate_access_token},
+    util::{BoxFuture, block_on},
 };
-use axum::{
-    Router,
-    http::{HeaderMap, header},
-};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, io, sync::Arc};
 
 #[derive(Debug, Clone)]
 pub struct EndpointOptions {
@@ -170,15 +168,12 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
-    pub fn resolve_base_url(&self, headers: &HeaderMap) -> String {
+    pub fn resolve_base_url(&self, headers: &HttpHeaders) -> String {
         if let Some(origin) = &self.options.public_origin {
             return origin.trim_end_matches('/').to_owned();
         }
-        if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-            let scheme = headers
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("http");
+        if let Some(host) = headers.get("host") {
+            let scheme = headers.get("x-forwarded-proto").unwrap_or("http");
             return format!("{scheme}://{host}");
         }
         self.options
@@ -209,8 +204,29 @@ impl IdentityServer {
         IdentityServerBuilder::new()
     }
 
-    pub fn router(&self) -> Router {
-        build_router(Arc::clone(&self.state))
+    /// Dispatches a framework-agnostic `HttpRequest` asynchronously.
+    pub fn handle(&self, req: HttpRequest) -> BoxFuture<'_, HttpResponse> {
+        Box::pin(dispatch(Arc::clone(&self.state), req))
+    }
+
+    /// Dispatches a framework-agnostic `HttpRequest` synchronously using the built-in executor.
+    pub fn handle_sync(&self, req: HttpRequest) -> HttpResponse {
+        block_on(self.handle(req))
+    }
+
+    /// Creates a composable `HttpApp` backed by this `IdentityServer` without any web framework.
+    pub fn app(&self) -> HttpApp {
+        HttpApp::from_server(self.clone())
+    }
+
+    /// Binds the built-in HTTP/1.1 server directly to `addr` (e.g. `"127.0.0.1:5000"`).
+    pub fn bind(&self, addr: &str) -> io::Result<BuiltInServer> {
+        self.app().bind(addr)
+    }
+
+    /// Runs the built-in HTTP/1.1 server synchronously on `addr`.
+    pub fn serve(&self, addr: &str) -> io::Result<()> {
+        self.app().serve(addr)
     }
 
     pub fn interaction(&self) -> InteractionService {
@@ -267,7 +283,7 @@ impl IdentityServer {
 /// Multi-Tenancy / Spaces container (Duende IdentityServer 8): hosts multiple isolated
 /// `IdentityServer` instances under path prefixes (`/{space}/...`), each with its own issuer,
 /// keys, stores, and session cookies.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct IdentityServerSpaces {
     tenants: HashMap<String, IdentityServer>,
 }
@@ -287,13 +303,39 @@ impl IdentityServerSpaces {
         self.tenants.get(name.trim_matches('/'))
     }
 
-    pub fn router(&self) -> Router {
-        let mut root = Router::new();
-        for (name, server) in &self.tenants {
-            let prefix = format!("/{name}");
-            root = root.nest(&prefix, server.router());
+    #[cfg(feature = "axum")]
+    pub(crate) fn tenants(&self) -> &HashMap<String, IdentityServer> {
+        &self.tenants
+    }
+
+    pub async fn handle(&self, mut req: HttpRequest) -> HttpResponse {
+        let trimmed = req.path.trim_start_matches('/');
+        let (space, rest) = match trimmed.split_once('/') {
+            Some((sp, tail)) => (sp, format!("/{tail}")),
+            None => (trimmed, "/".to_owned()),
+        };
+        if let Some(server) = self.tenants.get(space) {
+            req.path = rest;
+            server.handle(req).await
+        } else {
+            HttpResponse::not_found()
         }
-        root
+    }
+
+    pub fn handle_sync(&self, req: HttpRequest) -> HttpResponse {
+        block_on(self.handle(req))
+    }
+
+    pub fn app(&self) -> HttpApp {
+        HttpApp::from_spaces(self.clone())
+    }
+
+    pub fn bind(&self, addr: &str) -> io::Result<BuiltInServer> {
+        self.app().bind(addr)
+    }
+
+    pub fn serve(&self, addr: &str) -> io::Result<()> {
+        self.app().serve(addr)
     }
 }
 

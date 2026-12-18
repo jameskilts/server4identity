@@ -4,6 +4,7 @@ use crate::{
         random_hex,
     },
     error::{Error, ProtocolError},
+    http::HttpHeaders,
     models::{
         AccessTokenType, Client, GrantFilter, PersistedGrant, ReferenceTokenData,
         RefreshTokenData, Resources, Subject, TokenExpiration, TokenUsage, grant_types_store,
@@ -12,7 +13,6 @@ use crate::{
     util::now_unix,
     validation::{TokenScheme, validate_dpop_proof},
 };
-use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -620,7 +620,7 @@ pub async fn validate_access_token(
 pub async fn validate_presented_access_token(
     scheme: TokenScheme,
     token: &str,
-    headers: &HeaderMap,
+    headers: &HttpHeaders,
     method: &str,
     htu: &str,
     expected_issuer: &str,

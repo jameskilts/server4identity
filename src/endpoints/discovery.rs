@@ -1,22 +1,17 @@
 use crate::{
     crypto::JwkSet,
     error::ProtocolError,
+    http::{HttpHeaders, HttpRequest, HttpResponse},
     server::ServerState,
-    util::json_response,
-};
-use axum::{
-    extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::IntoResponse,
 };
 use serde_json::{Map, Value};
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 pub async fn discovery_configuration(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse, ProtocolError> {
-    let base_url = state.resolve_base_url(&headers);
+    state: &ServerState,
+    req: &HttpRequest,
+) -> Result<HttpResponse, ProtocolError> {
+    let base_url = state.resolve_base_url(&req.headers);
     let issuer = state.resolve_issuer(&base_url);
     let opts = &state.options;
     let eps = &opts.endpoints;
@@ -273,17 +268,12 @@ pub async fn discovery_configuration(
     );
     doc.insert("request_parameter_supported".into(), Value::Bool(true));
 
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=3600"),
-    );
-    Ok(json_response(StatusCode::OK, resp_headers, &Value::Object(doc)))
+    let mut resp_headers = HttpHeaders::new();
+    resp_headers.insert("Cache-Control", "public, max-age=3600");
+    Ok(HttpResponse::json(200, resp_headers, &Value::Object(doc)))
 }
 
-pub async fn jwks(
-    State(state): State<Arc<ServerState>>,
-) -> Result<impl IntoResponse, ProtocolError> {
+pub async fn jwks(state: &ServerState) -> Result<HttpResponse, ProtocolError> {
     let keys = state
         .signing_keys
         .get_signing_keys()
@@ -292,10 +282,7 @@ pub async fn jwks(
     let set = JwkSet {
         keys: keys.into_iter().map(|k| k.public_jwk().clone()).collect(),
     };
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=3600"),
-    );
-    Ok(json_response(StatusCode::OK, headers, &set))
+    let mut headers = HttpHeaders::new();
+    headers.insert("Cache-Control", "public, max-age=3600");
+    Ok(HttpResponse::json(200, headers, &set))
 }

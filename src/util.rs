@@ -1,53 +1,45 @@
-use crate::error::Error;
-use axum::{
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-};
-use serde::Serialize;
+use crate::{error::Error, http::HttpHeaders};
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
     pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Wake, Waker},
+    thread::{self, Thread},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+struct ThreadWake(Thread);
+
+impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Minimal single-future executor requiring no async runtime crate.
+pub fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = Box::pin(fut);
+    let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
-}
-
-pub fn json_response<T: Serialize>(
-    status: StatusCode,
-    mut headers: HeaderMap,
-    value: &T,
-) -> Response {
-    match serde_json::to_vec(value) {
-        Ok(bytes) => {
-            headers
-                .entry(header::CONTENT_TYPE)
-                .or_insert_with(|| HeaderValue::from_static("application/json"));
-            (status, headers, bytes).into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("JSON serialization error: {e}"),
-        )
-            .into_response(),
-    }
-}
-
-pub fn scim_json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/scim+json"),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    json_response(status, headers, value)
 }
 
 // -----------------------------------------------------------------------------
@@ -248,7 +240,11 @@ pub fn append_query_param(base: &str, key: &str, value: &str) -> String {
 
 pub fn extract_origin(uri: &str) -> Option<String> {
     let (scheme, rest) = uri.split_once("://")?;
-    if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.') {
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+    {
         return None;
     }
     let authority = rest.split(['/', '?', '#']).next()?;
@@ -269,15 +265,13 @@ pub fn is_valid_absolute_uri_no_fragment(uri: &str) -> bool {
     extract_origin(uri).is_some()
 }
 
-pub fn parse_cookies(headers: &HeaderMap) -> BTreeMap<String, String> {
+pub fn parse_cookies(headers: &HttpHeaders) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for val in headers.get_all(header::COOKIE) {
-        if let Ok(raw) = val.to_str() {
-            for part in raw.split(';') {
-                let trimmed = part.trim();
-                if let Some((k, v)) = trimmed.split_once('=') {
-                    out.insert(k.trim().to_owned(), v.trim().to_owned());
-                }
+    for raw in headers.get_all("cookie") {
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                out.insert(k.trim().to_owned(), v.trim().to_owned());
             }
         }
     }
@@ -320,7 +314,7 @@ pub fn html_escape(input: &str) -> String {
 }
 
 // -----------------------------------------------------------------------------
-// Minimal ASN.1 DER & PEM Parser for RSA Public/Private Keys (No `rsa` crate)
+// Minimal ASN.1 DER & PEM Parser for RSA Public/Private Keys
 // -----------------------------------------------------------------------------
 
 /// Parses a DER-encoded RSAPublicKey `SEQUENCE { modulus INTEGER, publicExponent INTEGER }`
@@ -430,7 +424,9 @@ mod tests {
         let enc = url_encode(raw);
         assert_eq!(url_decode(&enc), raw);
 
-        let parsed = parse_form_urlencoded_multi("resource=https%3A%2F%2Fa.test&resource=https%3A%2F%2Fb.test");
+        let parsed = parse_form_urlencoded_multi(
+            "resource=https%3A%2F%2Fa.test&resource=https%3A%2F%2Fb.test",
+        );
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].1, "https://a.test");
         assert_eq!(parsed[1].1, "https://b.test");
@@ -438,19 +434,12 @@ mod tests {
 
     #[test]
     fn cookie_and_der_parsing() {
-        let mut hm = HeaderMap::new();
-        hm.insert(
-            header::COOKIE,
-            HeaderValue::from_static("foo=bar; idsrv.session=abc123"),
-        );
+        let mut hm = HttpHeaders::new();
+        hm.insert("Cookie", "foo=bar; idsrv.session=abc123");
         let cookies = parse_cookies(&hm);
         assert_eq!(cookies.get("idsrv.session").map(String::as_str), Some("abc123"));
 
-        // RSAPublicKey DER: SEQUENCE { INTEGER 0x00, 0xAB, 0xCD; INTEGER 0x01, 0x00, 0x01 }
-        let der = [0x30, 0x09, 0x02, 0x03, 0x00, 0xAB, 0xCD, 0x02, 0x03, 0x01, 0x00, 0x01][..].to_vec();
-        // fix sequence len = 10
-        let mut valid_der = der;
-        valid_der[1] = 10;
+        let valid_der = vec![0x30, 10, 0x02, 0x03, 0x00, 0xAB, 0xCD, 0x02, 0x03, 0x01, 0x00, 0x01];
         let (n, e) = parse_rsa_public_key_der(&valid_der).unwrap();
         assert_eq!(n, vec![0xAB, 0xCD]);
         assert_eq!(e, vec![0x01, 0x00, 0x01]);
