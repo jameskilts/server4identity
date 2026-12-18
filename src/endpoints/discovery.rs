@@ -2,11 +2,11 @@ use crate::{
     crypto::JwkSet,
     error::ProtocolError,
     server::ServerState,
+    util::json_response,
 };
 use axum::{
-    Json,
     extract::State,
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
 };
 use serde_json::{Map, Value};
@@ -40,6 +40,16 @@ pub async fn discovery_configuration(
         doc.insert(
             "authorization_endpoint".into(),
             Value::String(format!("{base_url}/connect/authorize")),
+        );
+    }
+    if eps.enable_par {
+        doc.insert(
+            "pushed_authorization_request_endpoint".into(),
+            Value::String(format!("{base_url}/connect/par")),
+        );
+        doc.insert(
+            "require_pushed_authorization_requests".into(),
+            Value::Bool(opts.require_pushed_authorization_requests),
         );
     }
     if eps.enable_token {
@@ -88,6 +98,25 @@ pub async fn discovery_configuration(
             Value::String(format!("{base_url}/connect/deviceauthorization")),
         );
     }
+    if eps.enable_ciba {
+        doc.insert(
+            "backchannel_authentication_endpoint".into(),
+            Value::String(format!("{base_url}/connect/ciba")),
+        );
+        doc.insert(
+            "backchannel_token_delivery_modes_supported".into(),
+            Value::Array(vec![Value::String("poll".into())]),
+        );
+        doc.insert(
+            "backchannel_user_code_parameter_supported".into(),
+            Value::Bool(false),
+        );
+    }
+
+    doc.insert(
+        "authorization_response_iss_parameter_supported".into(),
+        Value::Bool(opts.emit_issuer_identification_response_parameter),
+    );
 
     let resources = state
         .resources
@@ -159,6 +188,9 @@ pub async fn discovery_configuration(
     if eps.enable_device_authorization {
         grant_types.push("urn:ietf:params:oauth:grant-type:device_code".to_owned());
     }
+    if eps.enable_ciba {
+        grant_types.push("urn:openid:params:grant-type:ciba".to_owned());
+    }
     for ext in state.extension_grants.keys() {
         grant_types.push(ext.clone());
     }
@@ -183,10 +215,18 @@ pub async fn discovery_configuration(
     doc.insert(
         "response_modes_supported".into(),
         Value::Array(
-            ["form_post", "query", "fragment"]
-                .iter()
-                .map(|s| Value::String((*s).into()))
-                .collect(),
+            [
+                "form_post",
+                "query",
+                "fragment",
+                "jwt",
+                "query.jwt",
+                "fragment.jwt",
+                "form_post.jwt",
+            ]
+            .iter()
+            .map(|s| Value::String((*s).into()))
+            .collect(),
         ),
     );
     doc.insert(
@@ -205,24 +245,40 @@ pub async fn discovery_configuration(
 
     let mut signing_algs: BTreeSet<String> = keys.iter().map(|k| k.alg().as_str().into()).collect();
     if signing_algs.is_empty() {
-        signing_algs.insert("RS256".into());
+        signing_algs.insert("ES256".into());
     }
+    let signing_algs_vec: Vec<Value> = signing_algs.into_iter().map(Value::String).collect();
     doc.insert(
         "id_token_signing_alg_values_supported".into(),
-        Value::Array(signing_algs.into_iter().map(Value::String).collect()),
+        Value::Array(signing_algs_vec.clone()),
+    );
+    doc.insert(
+        "authorization_signing_alg_values_supported".into(),
+        Value::Array(signing_algs_vec),
+    );
+
+    let all_algs = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384"];
+    let all_algs_val: Vec<Value> = all_algs.iter().map(|s| Value::String((*s).into())).collect();
+    doc.insert(
+        "dpop_signing_alg_values_supported".into(),
+        Value::Array(all_algs_val.clone()),
+    );
+    doc.insert(
+        "request_object_signing_alg_values_supported".into(),
+        Value::Array(all_algs_val),
     );
     doc.insert(
         "code_challenge_methods_supported".into(),
         Value::Array(vec![Value::String("plain".into()), Value::String("S256".into())]),
     );
-    doc.insert("request_parameter_supported".into(), Value::Bool(false));
+    doc.insert("request_parameter_supported".into(), Value::Bool(true));
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=3600"),
     );
-    Ok((resp_headers, Json(Value::Object(doc))))
+    Ok(json_response(StatusCode::OK, resp_headers, &Value::Object(doc)))
 }
 
 pub async fn jwks(
@@ -241,5 +297,5 @@ pub async fn jwks(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=3600"),
     );
-    Ok((headers, Json(set)))
+    Ok(json_response(StatusCode::OK, headers, &set))
 }

@@ -1,10 +1,10 @@
 use crate::{
     crypto::{Jwk, SigningAlgorithm, constant_time_eq, sha256_base64, sha512_base64},
     error::Error,
+    util::now_unix,
 };
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GrantType {
@@ -14,6 +14,7 @@ pub enum GrantType {
     ClientCredentials,
     ResourceOwnerPassword,
     DeviceCode,
+    Ciba,
     Custom(String),
 }
 
@@ -26,6 +27,7 @@ impl GrantType {
             Self::ClientCredentials => "client_credentials",
             Self::ResourceOwnerPassword => "password",
             Self::DeviceCode => "urn:ietf:params:oauth:grant-type:device_code",
+            Self::Ciba => "urn:openid:params:grant-type:ciba",
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -38,6 +40,7 @@ impl GrantType {
             "client_credentials" => Self::ClientCredentials,
             "password" => Self::ResourceOwnerPassword,
             "urn:ietf:params:oauth:grant-type:device_code" => Self::DeviceCode,
+            "urn:openid:params:grant-type:ciba" => Self::Ciba,
             other => Self::Custom(other.to_owned()),
         }
     }
@@ -65,11 +68,23 @@ pub enum TokenExpiration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DPoPValidationMode {
+    #[default]
+    Iat,
+    Nonce,
+    IatAndNonce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ResponseMode {
     #[default]
     Query,
     Fragment,
     FormPost,
+    Jwt,
+    QueryJwt,
+    FragmentJwt,
+    FormPostJwt,
 }
 
 impl ResponseMode {
@@ -78,6 +93,10 @@ impl ResponseMode {
             Self::Query => "query",
             Self::Fragment => "fragment",
             Self::FormPost => "form_post",
+            Self::Jwt => "jwt",
+            Self::QueryJwt => "query.jwt",
+            Self::FragmentJwt => "fragment.jwt",
+            Self::FormPostJwt => "form_post.jwt",
         }
     }
 
@@ -86,8 +105,19 @@ impl ResponseMode {
             "query" => Some(Self::Query),
             "fragment" => Some(Self::Fragment),
             "form_post" => Some(Self::FormPost),
+            "jwt" => Some(Self::Jwt),
+            "query.jwt" => Some(Self::QueryJwt),
+            "fragment.jwt" => Some(Self::FragmentJwt),
+            "form_post.jwt" => Some(Self::FormPostJwt),
             _ => None,
         }
+    }
+
+    pub fn is_jarm(&self) -> bool {
+        matches!(
+            self,
+            Self::Jwt | Self::QueryJwt | Self::FragmentJwt | Self::FormPostJwt
+        )
     }
 }
 
@@ -103,7 +133,7 @@ pub enum SecretKind {
 pub struct Secret {
     pub kind: SecretKind,
     pub description: Option<String>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<i64>,
 }
 
 impl Secret {
@@ -139,16 +169,16 @@ impl Secret {
         }
     }
 
-    pub fn expires_at(mut self, expires_at: DateTime<Utc>) -> Self {
-        self.expires_at = Some(expires_at);
+    pub fn expires_at(mut self, unix_seconds: i64) -> Self {
+        self.expires_at = Some(unix_seconds);
         self
     }
 
-    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired(&self, now: i64) -> bool {
         self.expires_at.is_some_and(|exp| exp <= now)
     }
 
-    pub fn verify_shared_secret(&self, candidate: &str, now: DateTime<Utc>) -> bool {
+    pub fn verify_shared_secret(&self, candidate: &str, now: i64) -> bool {
         if self.is_expired(now) {
             return false;
         }
@@ -179,6 +209,10 @@ pub struct Client {
     pub allowed_grant_types: Vec<GrantType>,
     pub require_pkce: bool,
     pub allow_plain_text_pkce: bool,
+    pub require_pushed_authorization_requests: bool,
+    pub require_request_object: bool,
+    pub require_dpop: bool,
+    pub dpop_validation_mode: DPoPValidationMode,
     pub allow_access_tokens_via_browser: bool,
     pub redirect_uris: Vec<String>,
     pub post_logout_redirect_uris: Vec<String>,
@@ -209,6 +243,7 @@ pub struct Client {
     pub pairwise_subject_salt: Option<String>,
     pub user_sso_lifetime: Option<i64>,
     pub device_code_lifetime: i64,
+    pub ciba_lifetime: i64,
     pub allowed_cors_origins: Vec<String>,
     pub properties: BTreeMap<String, String>,
 }
@@ -226,6 +261,10 @@ impl Default for Client {
             allowed_grant_types: Vec::new(),
             require_pkce: true,
             allow_plain_text_pkce: false,
+            require_pushed_authorization_requests: false,
+            require_request_object: false,
+            require_dpop: false,
+            dpop_validation_mode: DPoPValidationMode::Iat,
             allow_access_tokens_via_browser: false,
             redirect_uris: Vec::new(),
             post_logout_redirect_uris: Vec::new(),
@@ -256,6 +295,7 @@ impl Default for Client {
             pairwise_subject_salt: None,
             user_sso_lifetime: None,
             device_code_lifetime: 300,
+            ciba_lifetime: 300,
             allowed_cors_origins: Vec::new(),
             properties: BTreeMap::new(),
         }
@@ -276,6 +316,23 @@ impl Client {
         Self {
             client_id: client_id.into(),
             require_client_secret: false,
+            ..Default::default()
+        }
+    }
+
+    /// FAPI 2.0 Security Profile preset (PAR + PKCE S256 + DPoP + `private_key_jwt`).
+    pub fn fapi2(client_id: impl Into<String>, public_jwk: Jwk) -> Self {
+        Self {
+            client_id: client_id.into(),
+            require_client_secret: true,
+            client_secrets: vec![Secret::jwk(public_jwk)],
+            allowed_grant_types: vec![GrantType::AuthorizationCode],
+            require_pkce: true,
+            allow_plain_text_pkce: false,
+            require_pushed_authorization_requests: true,
+            require_dpop: true,
+            dpop_validation_mode: DPoPValidationMode::IatAndNonce,
+            allow_access_tokens_via_browser: false,
             ..Default::default()
         }
     }
@@ -326,6 +383,26 @@ impl Client {
         self
     }
 
+    pub fn require_par(mut self, require: bool) -> Self {
+        self.require_pushed_authorization_requests = require;
+        self
+    }
+
+    pub fn require_dpop(mut self, require: bool) -> Self {
+        self.require_dpop = require;
+        self
+    }
+
+    pub fn dpop_validation_mode(mut self, mode: DPoPValidationMode) -> Self {
+        self.dpop_validation_mode = mode;
+        self
+    }
+
+    pub fn require_request_object(mut self, require: bool) -> Self {
+        self.require_request_object = require;
+        self
+    }
+
     pub fn allow_offline_access(mut self, allow: bool) -> Self {
         self.allow_offline_access = allow;
         self
@@ -371,7 +448,6 @@ impl Client {
         self
     }
 
-    /// Mirrors `IdentityServer4.Models.Client.ValidateGrantTypes`.
     pub fn validate_grant_types(grant_types: &[GrantType]) -> Result<(), Error> {
         if grant_types.is_empty() {
             return Err(Error::InvalidGrantTypes(
@@ -394,7 +470,6 @@ impl Client {
             }
         }
 
-        // Prevent response_type downgrade attacks between interactive grant types
         let has = |target: GrantType| grant_types.contains(&target);
         if has(GrantType::Implicit) && has(GrantType::AuthorizationCode) {
             return Err(Error::InvalidGrantTypes(
@@ -421,6 +496,48 @@ impl Client {
         }
         if !self.allowed_grant_types.is_empty() {
             Self::validate_grant_types(&self.allowed_grant_types)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates FAPI 2.0 Security Profile compliance for this client configuration.
+    pub fn validate_fapi2(&self) -> Result<(), Error> {
+        if !self.require_pushed_authorization_requests {
+            return Err(Error::Config(format!(
+                "FAPI 2.0 client '{}' must set require_pushed_authorization_requests = true",
+                self.client_id
+            )));
+        }
+        if !self.require_pkce || self.allow_plain_text_pkce {
+            return Err(Error::Config(format!(
+                "FAPI 2.0 client '{}' must enforce S256 PKCE",
+                self.client_id
+            )));
+        }
+        if !self.require_dpop {
+            return Err(Error::Config(format!(
+                "FAPI 2.0 client '{}' must enforce DPoP sender-constrained tokens",
+                self.client_id
+            )));
+        }
+        if self.allow_access_tokens_via_browser
+            || self.allowed_grant_types.contains(&GrantType::Implicit)
+            || self.allowed_grant_types.contains(&GrantType::ResourceOwnerPassword)
+        {
+            return Err(Error::Config(format!(
+                "FAPI 2.0 client '{}' cannot use implicit, password, or browser access tokens",
+                self.client_id
+            )));
+        }
+        if !self
+            .client_secrets
+            .iter()
+            .any(|s| matches!(s.kind, SecretKind::Jwk(_)))
+        {
+            return Err(Error::Config(format!(
+                "FAPI 2.0 client '{}' requires asymmetric JWK authentication (private_key_jwt)",
+                self.client_id
+            )));
         }
         Ok(())
     }
@@ -565,6 +682,7 @@ impl ApiScope {
 pub struct ApiResource {
     pub enabled: bool,
     pub name: String,
+    pub resource_uri: Option<String>,
     pub display_name: Option<String>,
     pub description: Option<String>,
     pub show_in_discovery_document: bool,
@@ -583,6 +701,7 @@ impl ApiResource {
         Self {
             enabled: true,
             display_name: Some(name.clone()),
+            resource_uri: None,
             name,
             description: None,
             show_in_discovery_document: true,
@@ -591,6 +710,11 @@ impl ApiResource {
             user_claims: Vec::new(),
             allowed_access_token_signing_algorithms: Vec::new(),
         }
+    }
+
+    pub fn resource_uri(mut self, uri: impl Into<String>) -> Self {
+        self.resource_uri = Some(uri.into());
+        self
     }
 
     pub fn secret(mut self, secret: Secret) -> Self {
@@ -634,7 +758,7 @@ impl Resources {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Subject {
     pub subject_id: String,
-    pub auth_time: DateTime<Utc>,
+    pub auth_time: i64,
     pub idp: String,
     pub amr: Vec<String>,
     pub claims: BTreeMap<String, serde_json::Value>,
@@ -644,7 +768,7 @@ impl Subject {
     pub fn new(subject_id: impl Into<String>) -> Self {
         Self {
             subject_id: subject_id.into(),
-            auth_time: Utc::now(),
+            auth_time: now_unix(),
             idp: "local".into(),
             amr: vec!["pwd".into()],
             claims: BTreeMap::new(),
@@ -671,7 +795,7 @@ impl Subject {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestUser {
     pub subject_id: String,
     pub username: String,
@@ -718,7 +842,7 @@ impl TestUser {
             .or_insert_with(|| serde_json::Value::String(self.username.clone()));
         Subject {
             subject_id: self.subject_id.clone(),
-            auth_time: Utc::now(),
+            auth_time: now_unix(),
             idp: "local".into(),
             amr: vec!["pwd".into()],
             claims,
@@ -734,9 +858,9 @@ pub struct PersistedGrant {
     pub session_id: Option<String>,
     pub client_id: String,
     pub description: Option<String>,
-    pub creation_time: DateTime<Utc>,
-    pub expiration: Option<DateTime<Utc>>,
-    pub consumed_time: Option<DateTime<Utc>>,
+    pub creation_time: i64,
+    pub expiration: Option<i64>,
+    pub consumed_time: Option<i64>,
     pub data: String,
 }
 
@@ -755,13 +879,15 @@ pub mod grant_types_store {
     pub const USER_CONSENT: &str = "user_consent";
     pub const DEVICE_CODE: &str = "device_code";
     pub const PENDING_AUTHORIZE: &str = "pending_authorize";
+    pub const PAR_REQUEST: &str = "par_request";
+    pub const CIBA_REQUEST: &str = "ciba_request";
     pub const ERROR_MESSAGE: &str = "error_message";
     pub const LOGOUT_MESSAGE: &str = "logout_message";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorizationCodeData {
-    pub creation_time: DateTime<Utc>,
+    pub creation_time: i64,
     pub lifetime: i64,
     pub client_id: String,
     pub subject: Subject,
@@ -771,31 +897,36 @@ pub struct AuthorizationCodeData {
     pub nonce: Option<String>,
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
+    pub dpop_jkt: Option<String>,
+    pub resources: Vec<String>,
     pub is_openid: bool,
     pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefreshTokenData {
-    pub creation_time: DateTime<Utc>,
+    pub creation_time: i64,
     pub lifetime: i64,
-    pub absolute_expiration: DateTime<Utc>,
+    pub absolute_expiration: i64,
     pub client_id: String,
     pub subject: Subject,
     pub session_id: Option<String>,
     pub scopes: Vec<String>,
+    pub resources: Vec<String>,
+    pub dpop_jkt: Option<String>,
     pub access_token_claims: BTreeMap<String, serde_json::Value>,
     pub version: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReferenceTokenData {
-    pub creation_time: DateTime<Utc>,
+    pub creation_time: i64,
     pub lifetime: i64,
     pub issuer: String,
     pub client_id: String,
     pub audiences: Vec<String>,
     pub scopes: Vec<String>,
+    pub dpop_jkt: Option<String>,
     pub subject: Option<Subject>,
     pub session_id: Option<String>,
     pub claims: BTreeMap<String, serde_json::Value>,
@@ -806,13 +937,13 @@ pub struct UserConsentData {
     pub subject_id: String,
     pub client_id: String,
     pub scopes: Vec<String>,
-    pub creation_time: DateTime<Utc>,
-    pub expiration: Option<DateTime<Utc>>,
+    pub creation_time: i64,
+    pub expiration: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceCodeData {
-    pub creation_time: DateTime<Utc>,
+    pub creation_time: i64,
     pub lifetime: i64,
     pub device_code: String,
     pub user_code: String,
@@ -822,9 +953,37 @@ pub struct DeviceCodeData {
     pub subject: Option<Subject>,
     pub is_authorized: bool,
     pub is_denied: bool,
-    pub last_polled_at: Option<DateTime<Utc>>,
+    pub last_polled_at: Option<i64>,
     pub interval: i64,
     pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushedAuthorizationData {
+    pub client_id: String,
+    pub params: HashMap<String, String>,
+    pub resources: Vec<String>,
+    pub dpop_jkt: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackchannelAuthRequestData {
+    pub auth_req_id: String,
+    pub client_id: String,
+    pub requested_scopes: Vec<String>,
+    pub authorized_scopes: Vec<String>,
+    pub resources: Vec<String>,
+    pub binding_message: Option<String>,
+    pub login_hint: Option<String>,
+    pub subject: Option<Subject>,
+    pub is_completed: bool,
+    pub is_denied: bool,
+    pub creation_time: i64,
+    pub expires_at: i64,
+    pub interval: i64,
+    pub last_polled_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -835,10 +994,12 @@ pub struct PendingAuthorizeRequest {
     pub response_type: String,
     pub response_mode: ResponseMode,
     pub scopes: Vec<String>,
+    pub resources: Vec<String>,
     pub state: Option<String>,
     pub nonce: Option<String>,
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
+    pub dpop_jkt: Option<String>,
     pub prompt: Vec<String>,
     pub max_age: Option<i64>,
     pub ui_locales: Option<String>,
@@ -847,7 +1008,7 @@ pub struct PendingAuthorizeRequest {
     pub login_hint: Option<String>,
     pub consent_granted: Option<Vec<String>>,
     pub consent_denied: bool,
-    pub created_at: DateTime<Utc>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -876,6 +1037,102 @@ pub struct UserSession {
     pub session_id: String,
     pub subject: Subject,
     pub client_ids: HashSet<String>,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionFilter {
+    pub subject_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DPoPProofInfo {
+    pub jkt: String,
+    pub jti: String,
+    pub htm: String,
+    pub htu: String,
+    pub nonce: Option<String>,
+}
+
+// -----------------------------------------------------------------------------
+// SCIM 2.0 & SAML 2.0 Models
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScimEmail {
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScimName {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub given_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScimUser {
+    pub schemas: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub user_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<ScimName>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emails: Vec<ScimEmail>,
+    #[serde(default = "default_true")]
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScimPatchOperation {
+    pub op: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScimPatchRequest {
+    pub schemas: Vec<String>,
+    #[serde(rename = "Operations")]
+    pub operations: Vec<ScimPatchOperation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SamlServiceProvider {
+    pub entity_id: String,
+    pub assertion_consumer_service_url: String,
+    pub name_id_format: String,
+    pub assertion_lifetime_seconds: i64,
+}
+
+impl SamlServiceProvider {
+    pub fn new(entity_id: impl Into<String>, acs_url: impl Into<String>) -> Self {
+        Self {
+            entity_id: entity_id.into(),
+            assertion_consumer_service_url: acs_url.into(),
+            name_id_format: "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified".into(),
+            assertion_lifetime_seconds: 300,
+        }
+    }
 }

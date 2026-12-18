@@ -1,55 +1,184 @@
 use crate::{
     crypto::{compute_session_state, random_handle, random_hex},
     error::ProtocolError,
-    interaction::{consent_key, error_key, extract_session_id_from_headers, pending_key},
+    interaction::{consent_key, error_key, extract_session_id_from_headers, par_key, pending_key},
     models::{
         AuthorizationCodeData, Client, ErrorMessage, GrantType, PendingAuthorizeRequest,
-        PersistedGrant, ResponseMode, UserConsentData, grant_types_store,
+        PersistedGrant, PushedAuthorizationData, ResponseMode, UserConsentData, grant_types_store,
     },
     server::ServerState,
-    tokens::{AccessTokenRequest, IdentityTokenRequest, create_access_token, create_identity_token},
-    validation::{ScopeRequirement, parse_response_type, validate_scopes},
+    tokens::{
+        AccessTokenRequest, IdentityTokenRequest, create_access_token, create_identity_token,
+        create_jarm_token,
+    },
+    util::{
+        append_query_param, encode_form_urlencoded, extract_origin, html_escape, json_response,
+        now_unix, parse_form_urlencoded_multi,
+    },
+    validation::{
+        ScopeRequirement, authenticate_client, parse_response_type, validate_dpop_proof,
+        validate_jar_request_object, validate_resource_indicators, validate_scopes,
+    },
 };
 use axum::{
-    extract::{Query, State},
+    extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
-use chrono::{Duration, Utc};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
-use url::Url;
+
+#[derive(Serialize)]
+struct ParResponse {
+    request_uri: String,
+    expires_in: i64,
+}
+
+/// RFC 9126 Pushed Authorization Request endpoint (`POST /connect/par`).
+pub async fn pushed_authorization(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Result<Response, ProtocolError> {
+    let base_url = state.resolve_base_url(&headers);
+    let issuer = state.resolve_issuer(&base_url);
+    let par_url = format!("{base_url}/connect/par");
+    let expected_audiences = vec![par_url.clone(), issuer.clone()];
+
+    let pairs = parse_form_urlencoded_multi(&body);
+    let mut form = HashMap::new();
+    let mut requested_resources = Vec::new();
+    for (k, v) in &pairs {
+        if k == "resource" && !v.is_empty() {
+            requested_resources.push(v.clone());
+        }
+        form.insert(k.clone(), v.clone());
+    }
+
+    let client =
+        authenticate_client(&headers, &form, state.clients.as_ref(), &expected_audiences).await?;
+
+    if form.contains_key("request_uri") {
+        return Err(ProtocolError::invalid_request(
+            "request_uri parameter is not allowed at the PAR endpoint",
+        ));
+    }
+
+    // Optional DPoP binding at PAR (RFC 9449 §10)
+    let dpop_info = validate_dpop_proof(
+        &headers,
+        "POST",
+        &par_url,
+        None,
+        false,
+        false,
+        &state.dpop_cache,
+        state.options.dpop_clock_skew_seconds,
+    )?;
+    if let (Some(info), Some(dpop_jkt_param)) = (&dpop_info, form.get("dpop_jkt"))
+        && info.jkt != *dpop_jkt_param
+    {
+        return Err(ProtocolError::invalid_dpop_proof(
+            "dpop_jkt parameter does not match DPoP proof header",
+        ));
+    }
+    let dpop_jkt = dpop_info
+        .map(|i| i.jkt)
+        .or_else(|| form.get("dpop_jkt").filter(|s| !s.is_empty()).cloned());
+
+    let authorize_url = format!("{base_url}/connect/authorize");
+    let (merged_params, merged_resources) = resolve_jar_and_params(
+        &state,
+        &client,
+        &issuer,
+        &authorize_url,
+        form,
+        requested_resources,
+    )?;
+
+    // Validate authorize parameters upfront before issuing request_uri
+    let validated = validate_authorize_params(&state, &client, &merged_params, &merged_resources).await?;
+
+    let now = now_unix();
+    let lifetime = state.options.par_request_lifetime_seconds;
+    let request_uri = format!("urn:ietf:params:oauth:request_uri:{}", random_handle(24));
+    let par_data = PushedAuthorizationData {
+        client_id: client.client_id.clone(),
+        params: merged_params,
+        resources: validated.resources,
+        dpop_jkt,
+        created_at: now,
+        expires_at: now + lifetime,
+    };
+
+    let serialized =
+        serde_json::to_string(&par_data).map_err(|e| ProtocolError::server_error(e.to_string()))?;
+    state
+        .grants
+        .store(PersistedGrant {
+            key: par_key(&request_uri),
+            grant_type: grant_types_store::PAR_REQUEST.into(),
+            subject_id: None,
+            session_id: None,
+            client_id: client.client_id,
+            description: None,
+            creation_time: now,
+            expiration: Some(now + lifetime),
+            consumed_time: None,
+            data: serialized,
+        })
+        .await
+        .map_err(|e| ProtocolError::server_error(e.to_string()))?;
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp_headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(json_response(
+        StatusCode::CREATED,
+        resp_headers,
+        &ParResponse {
+            request_uri,
+            expires_in: lifetime,
+        },
+    ))
+}
 
 pub async fn authorize_get(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
 ) -> Response {
-    process_authorize(state, headers, params).await
+    let pairs = parse_form_urlencoded_multi(raw_query.as_deref().unwrap_or(""));
+    process_authorize(state, headers, pairs).await
 }
 
 pub async fn authorize_post(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    axum::Form(params): axum::Form<HashMap<String, String>>,
+    body: String,
 ) -> Response {
-    process_authorize(state, headers, params).await
+    let pairs = parse_form_urlencoded_multi(&body);
+    process_authorize(state, headers, pairs).await
 }
 
 pub async fn authorize_callback(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
 ) -> Response {
     let base_url = state.resolve_base_url(&headers);
     let issuer = state.resolve_issuer(&base_url);
+    let mut params = HashMap::new();
+    for (k, v) in parse_form_urlencoded_multi(raw_query.as_deref().unwrap_or("")) {
+        params.insert(k, v);
+    }
 
     let Some(req_id) = params.get("requestId").filter(|s| !s.is_empty()) else {
         return redirect_to_error_page(
             &state,
-            &base_url,
             ErrorMessage {
                 error: "invalid_request".into(),
                 error_description: Some("missing requestId on authorize callback".into()),
@@ -69,7 +198,6 @@ pub async fn authorize_callback(
         _ => {
             return redirect_to_error_page(
                 &state,
-                &base_url,
                 ErrorMessage {
                     error: "invalid_request".into(),
                     error_description: Some("authorization request not found or expired".into()),
@@ -84,11 +212,10 @@ pub async fn authorize_callback(
         }
     };
 
-    if grant.expiration.is_some_and(|e| e <= Utc::now()) {
+    if grant.expiration.is_some_and(|e| e <= now_unix()) {
         let _ = state.grants.remove(&key).await;
         return redirect_to_error_page(
             &state,
-            &base_url,
             ErrorMessage {
                 error: "invalid_request".into(),
                 error_description: Some("authorization request expired".into()),
@@ -119,7 +246,6 @@ pub async fn authorize_callback(
     else {
         return redirect_to_error_page(
             &state,
-            &base_url,
             ErrorMessage {
                 error: "unauthorized_client".into(),
                 error_description: Some("unknown or disabled client".into()),
@@ -140,24 +266,84 @@ pub async fn authorize_callback(
     complete_authorize_flow(state, headers, base_url, issuer, client, pending, parsed_rt).await
 }
 
+struct ValidatedAuthorize {
+    redirect_uri: String,
+    parsed_rt: crate::validation::ParsedResponseType,
+    response_mode: ResponseMode,
+    scopes: Vec<String>,
+    resources: Vec<String>,
+    state_param: Option<String>,
+    nonce: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+    prompt: Vec<String>,
+    max_age: Option<i64>,
+    ui_locales: Option<String>,
+    display: Option<String>,
+    acr_values: Vec<String>,
+    login_hint: Option<String>,
+    dpop_jkt: Option<String>,
+}
+
+fn resolve_jar_and_params(
+    state: &ServerState,
+    client: &Client,
+    issuer: &str,
+    authorize_url: &str,
+    mut params: HashMap<String, String>,
+    requested_resources: Vec<String>,
+) -> Result<(HashMap<String, String>, Vec<String>), ProtocolError> {
+    if let Some(request_jwt) = params.get("request").filter(|s| !s.is_empty()).cloned() {
+        let jar_claims = validate_jar_request_object(
+            &request_jwt,
+            client,
+            issuer,
+            authorize_url,
+            state.options.strict_jar_validation,
+        )?;
+        for (k, v) in jar_claims {
+            params.insert(k, v);
+        }
+    } else if client.require_request_object || state.options.strict_jar_validation {
+        return Err(ProtocolError::invalid_request(
+            "signed request object (JAR) is required",
+        ));
+    }
+
+    let mut res = requested_resources;
+    if res.is_empty()
+        && let Some(r) = params.get("resource").filter(|s| !s.is_empty())
+    {
+        res.push(r.clone());
+    }
+    Ok((params, res))
+}
+
 async fn process_authorize(
     state: Arc<ServerState>,
     headers: HeaderMap,
-    params: HashMap<String, String>,
+    pairs: Vec<(String, String)>,
 ) -> Response {
     let base_url = state.resolve_base_url(&headers);
     let issuer = state.resolve_issuer(&base_url);
 
+    let mut params = HashMap::new();
+    let mut requested_resources = Vec::new();
+    for (k, v) in pairs {
+        if k == "resource" && !v.is_empty() {
+            requested_resources.push(v);
+        } else {
+            params.insert(k, v);
+        }
+    }
+
     let client_id = params.get("client_id").map(String::as_str).unwrap_or("");
-    let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
-    let state_param = params.get("state").cloned();
     let ui_locales = params.get("ui_locales").cloned();
     let display = params.get("display").cloned();
 
     if client_id.is_empty() {
         return redirect_to_error_page(
             &state,
-            &base_url,
             ErrorMessage {
                 error: "invalid_request".into(),
                 error_description: Some("client_id is missing".into()),
@@ -176,7 +362,6 @@ async fn process_authorize(
         Ok(_) => {
             return redirect_to_error_page(
                 &state,
-                &base_url,
                 ErrorMessage {
                     error: "unauthorized_client".into(),
                     error_description: Some("unknown or disabled client".into()),
@@ -192,114 +377,217 @@ async fn process_authorize(
         Err(e) => return ProtocolError::server_error(e.to_string()).into_response(),
     };
 
-    // Open-redirector defense: validate redirect_uri BEFORE redirecting any error to it
-    if redirect_uri.is_empty() || !client.redirect_uris.iter().any(|u| u == redirect_uri) {
-        return redirect_to_error_page(
+    // Resolve PAR request_uri if present
+    let mut dpop_jkt_from_par = None;
+    if let Some(request_uri) = params.get("request_uri").filter(|s| !s.is_empty()).cloned() {
+        let Some(grant) = state.grants.consume(&par_key(&request_uri)).await.ok().flatten() else {
+            return redirect_to_error_page(
+                &state,
+                ErrorMessage {
+                    error: "invalid_request_uri".into(),
+                    error_description: Some("unknown, expired, or already consumed request_uri".into()),
+                    client_id: Some(client.client_id),
+                    redirect_uri: None,
+                    response_mode: None,
+                    ui_locales,
+                    display_mode: display,
+                },
+            )
+            .await;
+        };
+        if grant.client_id != client.client_id || grant.expiration.is_some_and(|e| e <= now_unix()) {
+            return redirect_to_error_page(
+                &state,
+                ErrorMessage {
+                    error: "invalid_request_uri".into(),
+                    error_description: Some("request_uri expired or client mismatch".into()),
+                    client_id: Some(client.client_id),
+                    redirect_uri: None,
+                    response_mode: None,
+                    ui_locales,
+                    display_mode: display,
+                },
+            )
+            .await;
+        }
+        let Ok(par_data) = serde_json::from_str::<PushedAuthorizationData>(&grant.data) else {
+            return ProtocolError::server_error("corrupt PAR request").into_response();
+        };
+        params = par_data.params;
+        requested_resources = par_data.resources;
+        dpop_jkt_from_par = par_data.dpop_jkt;
+    } else {
+        if client.require_pushed_authorization_requests
+            || state.options.require_pushed_authorization_requests
+        {
+            return redirect_to_error_page(
+                &state,
+                ErrorMessage {
+                    error: "invalid_request".into(),
+                    error_description: Some("Pushed Authorization Request (PAR) is required".into()),
+                    client_id: Some(client.client_id),
+                    redirect_uri: None,
+                    response_mode: None,
+                    ui_locales,
+                    display_mode: display,
+                },
+            )
+            .await;
+        }
+        let authorize_url = format!("{base_url}/connect/authorize");
+        match resolve_jar_and_params(
             &state,
-            &base_url,
-            ErrorMessage {
-                error: "invalid_request".into(),
-                error_description: Some("invalid redirect_uri".into()),
-                client_id: Some(client.client_id),
-                redirect_uri: None,
-                response_mode: None,
-                ui_locales,
-                display_mode: display,
-            },
-        )
-        .await;
-    }
-
-    let raw_rt = params.get("response_type").map(String::as_str).unwrap_or("");
-    let Some(parsed_rt) = parse_response_type(raw_rt) else {
-        return redirect_to_error_page(
-            &state,
-            &base_url,
-            ErrorMessage {
-                error: "unsupported_response_type".into(),
-                error_description: Some("unsupported response_type".into()),
-                client_id: Some(client.client_id),
-                redirect_uri: Some(redirect_uri.to_owned()),
-                response_mode: Some(ResponseMode::Query),
-                ui_locales,
-                display_mode: display,
-            },
-        )
-        .await;
-    };
-
-    let response_mode = match params.get("response_mode").map(String::as_str) {
-        Some(rm) => match ResponseMode::parse(rm) {
-            Some(mode) if is_response_mode_allowed(&parsed_rt.grant_type, mode) => mode,
-            _ => {
+            &client,
+            &issuer,
+            &authorize_url,
+            params,
+            requested_resources,
+        ) {
+            Ok((p, r)) => {
+                params = p;
+                requested_resources = r;
+            }
+            Err(err) => {
                 return redirect_to_error_page(
                     &state,
-                    &base_url,
                     ErrorMessage {
-                        error: "invalid_request".into(),
-                        error_description: Some("invalid response_mode for grant_type".into()),
+                        error: err.error.into_owned(),
+                        error_description: err.description,
                         client_id: Some(client.client_id),
-                        redirect_uri: Some(redirect_uri.to_owned()),
-                        response_mode: Some(default_response_mode(&parsed_rt.grant_type)),
+                        redirect_uri: None,
+                        response_mode: None,
                         ui_locales,
                         display_mode: display,
                     },
                 )
                 .await;
             }
+        }
+    }
+
+    let validated = match validate_authorize_params(&state, &client, &params, &requested_resources).await {
+        Ok(v) => v,
+        Err(err) => {
+            let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
+            if !redirect_uri.is_empty() && client.redirect_uris.iter().any(|u| u == redirect_uri) {
+                let raw_rt = params.get("response_type").map(String::as_str).unwrap_or("");
+                if let Some(prt) = parse_response_type(raw_rt) {
+                    let rm = params
+                        .get("response_mode")
+                        .and_then(|s| ResponseMode::parse(s))
+                        .unwrap_or_else(|| default_response_mode(&prt.grant_type));
+                    return authorize_error_response(
+                        &state,
+                        &issuer,
+                        &client,
+                        redirect_uri,
+                        rm,
+                        params.get("state").map(String::as_str),
+                        &err.error,
+                        err.description.as_deref(),
+                        false,
+                    )
+                    .await;
+                }
+            }
+            return redirect_to_error_page(
+                &state,
+                ErrorMessage {
+                    error: err.error.into_owned(),
+                    error_description: err.description,
+                    client_id: Some(client.client_id),
+                    redirect_uri: None,
+                    response_mode: None,
+                    ui_locales,
+                    display_mode: display,
+                },
+            )
+            .await;
+        }
+    };
+
+    let dpop_jkt = dpop_jkt_from_par.or(validated.dpop_jkt);
+    let pending = PendingAuthorizeRequest {
+        id: random_handle(16),
+        client_id: client.client_id.clone(),
+        redirect_uri: validated.redirect_uri,
+        response_type: validated.parsed_rt.normalized.clone(),
+        response_mode: validated.response_mode,
+        scopes: validated.scopes,
+        resources: validated.resources,
+        state: validated.state_param,
+        nonce: validated.nonce,
+        code_challenge: validated.code_challenge,
+        code_challenge_method: validated.code_challenge_method,
+        dpop_jkt,
+        prompt: validated.prompt,
+        max_age: validated.max_age,
+        ui_locales: validated.ui_locales,
+        display: validated.display,
+        acr_values: validated.acr_values,
+        login_hint: validated.login_hint,
+        consent_granted: None,
+        consent_denied: false,
+        created_at: now_unix(),
+    };
+
+    complete_authorize_flow(
+        state,
+        headers,
+        base_url,
+        issuer,
+        client,
+        pending,
+        validated.parsed_rt,
+    )
+    .await
+}
+
+async fn validate_authorize_params(
+    state: &ServerState,
+    client: &Client,
+    params: &HashMap<String, String>,
+    requested_resources: &[String],
+) -> Result<ValidatedAuthorize, ProtocolError> {
+    let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
+    if redirect_uri.is_empty() || !client.redirect_uris.iter().any(|u| u == redirect_uri) {
+        return Err(ProtocolError::invalid_request("invalid redirect_uri"));
+    }
+
+    let raw_rt = params.get("response_type").map(String::as_str).unwrap_or("");
+    let parsed_rt = parse_response_type(raw_rt)
+        .ok_or_else(|| ProtocolError::unsupported_response_type("unsupported response_type"))?;
+
+    let response_mode = match params.get("response_mode").map(String::as_str) {
+        Some(rm) => match ResponseMode::parse(rm) {
+            Some(mode) if is_response_mode_allowed(&parsed_rt.grant_type, mode) => mode,
+            _ => {
+                return Err(ProtocolError::invalid_request(
+                    "invalid response_mode for grant_type",
+                ))
+            }
         },
         None => default_response_mode(&parsed_rt.grant_type),
     };
 
     if !client.allowed_grant_types.contains(&parsed_rt.grant_type) {
-        return authorize_error_response(
-            &state,
-            &base_url,
-            &client.client_id,
-            redirect_uri,
-            response_mode,
-            state_param.as_deref(),
-            "unauthorized_client",
-            Some("client is not authorized for this response_type"),
-            false,
-        )
-        .await;
+        return Err(ProtocolError::unauthorized_client(
+            "client is not authorized for this response_type",
+        ));
     }
 
     if parsed_rt.has_token && !client.allow_access_tokens_via_browser {
-        return authorize_error_response(
-            &state,
-            &base_url,
-            &client.client_id,
-            redirect_uri,
-            response_mode,
-            state_param.as_deref(),
-            "unauthorized_client",
-            Some("client is not allowed to receive access tokens via browser"),
-            false,
-        )
-        .await;
+        return Err(ProtocolError::unauthorized_client(
+            "client is not allowed to receive access tokens via browser",
+        ));
     }
 
-    // Scope validation
     let raw_scope = params.get("scope").map(String::as_str);
-    let (scopes, resources) = match validate_scopes(raw_scope, &client, state.resources.as_ref(), false).await {
-        Ok(res) => res,
-        Err(err) => {
-            return authorize_error_response(
-                &state,
-                &base_url,
-                &client.client_id,
-                redirect_uri,
-                response_mode,
-                state_param.as_deref(),
-                &err.error,
-                err.description.as_deref(),
-                false,
-            )
-            .await;
-        }
-    };
+    let (scopes, resources) =
+        validate_scopes(raw_scope, client, state.resources.as_ref(), false).await?;
+
+    let validated_resources =
+        validate_resource_indicators(requested_resources, state.resources.as_ref(), &scopes).await?;
 
     let has_openid = scopes.iter().any(|s| s == "openid");
     let has_api = !resources.api_scopes.is_empty();
@@ -308,86 +596,38 @@ async fn process_authorize(
         ScopeRequirement::None => {}
         ScopeRequirement::ResourceOnly => {
             if has_openid || !has_api {
-                return authorize_error_response(
-                    &state,
-                    &base_url,
-                    &client.client_id,
-                    redirect_uri,
-                    response_mode,
-                    state_param.as_deref(),
-                    "invalid_scope",
-                    Some("response_type=token requires API scopes without openid"),
-                    false,
-                )
-                .await;
+                return Err(ProtocolError::invalid_scope(
+                    "response_type=token requires API scopes without openid",
+                ));
             }
         }
         ScopeRequirement::IdentityOnly => {
             if !has_openid || has_api {
-                return authorize_error_response(
-                    &state,
-                    &base_url,
-                    &client.client_id,
-                    redirect_uri,
-                    response_mode,
-                    state_param.as_deref(),
-                    "invalid_scope",
-                    Some("response_type=id_token requires openid without API scopes"),
-                    false,
-                )
-                .await;
+                return Err(ProtocolError::invalid_scope(
+                    "response_type=id_token requires openid without API scopes",
+                ));
             }
         }
         ScopeRequirement::Identity => {
             if !has_openid {
-                return authorize_error_response(
-                    &state,
-                    &base_url,
-                    &client.client_id,
-                    redirect_uri,
-                    response_mode,
-                    state_param.as_deref(),
-                    "invalid_scope",
-                    Some("openid scope is required"),
-                    false,
-                )
-                .await;
+                return Err(ProtocolError::invalid_scope("openid scope is required"));
             }
         }
     }
 
     if scopes.iter().any(|s| s == "offline_access") && !parsed_rt.has_code {
-        return authorize_error_response(
-            &state,
-            &base_url,
-            &client.client_id,
-            redirect_uri,
-            response_mode,
-            state_param.as_deref(),
-            "invalid_scope",
-            Some("offline_access is only valid when requesting an authorization code"),
-            false,
-        )
-        .await;
+        return Err(ProtocolError::invalid_scope(
+            "offline_access is only valid when requesting an authorization code",
+        ));
     }
 
     let nonce = params.get("nonce").filter(|s| !s.is_empty()).cloned();
     if parsed_rt.has_id_token && nonce.is_none() {
-        return authorize_error_response(
-            &state,
-            &base_url,
-            &client.client_id,
-            redirect_uri,
-            response_mode,
-            state_param.as_deref(),
-            "invalid_request",
-            Some("nonce is required when requesting an id_token"),
-            false,
-        )
-        .await;
+        return Err(ProtocolError::invalid_request(
+            "nonce is required when requesting an id_token",
+        ));
     }
 
-    // PKCE validation
     let code_challenge = params
         .get("code_challenge")
         .filter(|s| !s.is_empty())
@@ -400,65 +640,25 @@ async fn process_authorize(
 
     if parsed_rt.has_code {
         if client.require_pkce && code_challenge.is_none() {
-            return authorize_error_response(
-                &state,
-                &base_url,
-                &client.client_id,
-                redirect_uri,
-                response_mode,
-                state_param.as_deref(),
-                "invalid_request",
-                Some("code_challenge is required"),
-                false,
-            )
-            .await;
+            return Err(ProtocolError::invalid_request("code_challenge is required"));
         }
         if let Some(ch) = &code_challenge {
             if !(43..=128).contains(&ch.len()) {
-                return authorize_error_response(
-                    &state,
-                    &base_url,
-                    &client.client_id,
-                    redirect_uri,
-                    response_mode,
-                    state_param.as_deref(),
-                    "invalid_request",
-                    Some("invalid code_challenge length"),
-                    false,
-                )
-                .await;
+                return Err(ProtocolError::invalid_request("invalid code_challenge length"));
             }
             let method = code_challenge_method.as_deref().unwrap_or("plain");
             match method {
                 "S256" => {}
                 "plain" if client.allow_plain_text_pkce => {}
                 "plain" => {
-                    return authorize_error_response(
-                        &state,
-                        &base_url,
-                        &client.client_id,
-                        redirect_uri,
-                        response_mode,
-                        state_param.as_deref(),
-                        "invalid_request",
-                        Some("plain code_challenge_method is not allowed"),
-                        false,
-                    )
-                    .await;
+                    return Err(ProtocolError::invalid_request(
+                        "plain code_challenge_method is not allowed",
+                    ))
                 }
                 _ => {
-                    return authorize_error_response(
-                        &state,
-                        &base_url,
-                        &client.client_id,
-                        redirect_uri,
-                        response_mode,
-                        state_param.as_deref(),
-                        "invalid_request",
-                        Some("unsupported code_challenge_method"),
-                        false,
-                    )
-                    .await;
+                    return Err(ProtocolError::invalid_request(
+                        "unsupported code_challenge_method",
+                    ))
                 }
             }
         }
@@ -469,68 +669,40 @@ async fn process_authorize(
         .map(|s| s.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default();
     if prompt.iter().any(|p| p == "none") && prompt.len() > 1 {
-        return authorize_error_response(
-            &state,
-            &base_url,
-            &client.client_id,
-            redirect_uri,
-            response_mode,
-            state_param.as_deref(),
-            "invalid_request",
-            Some("prompt=none cannot be combined with other prompt values"),
-            false,
-        )
-        .await;
+        return Err(ProtocolError::invalid_request(
+            "prompt=none cannot be combined with other prompt values",
+        ));
     }
 
     let max_age = match params.get("max_age").filter(|s| !s.is_empty()) {
         Some(raw) => match raw.parse::<i64>() {
             Ok(v) if v >= 0 => Some(v),
-            _ => {
-                return authorize_error_response(
-                    &state,
-                    &base_url,
-                    &client.client_id,
-                    redirect_uri,
-                    response_mode,
-                    state_param.as_deref(),
-                    "invalid_request",
-                    Some("invalid max_age"),
-                    false,
-                )
-                .await;
-            }
+            _ => return Err(ProtocolError::invalid_request("invalid max_age")),
         },
         None => None,
     };
 
-    let req_id = random_handle(16);
-    let pending = PendingAuthorizeRequest {
-        id: req_id,
-        client_id: client.client_id.clone(),
+    Ok(ValidatedAuthorize {
         redirect_uri: redirect_uri.to_owned(),
-        response_type: parsed_rt.normalized.clone(),
+        parsed_rt,
         response_mode,
         scopes,
-        state: state_param,
+        resources: validated_resources,
+        state_param: params.get("state").cloned(),
         nonce,
         code_challenge,
         code_challenge_method,
         prompt,
         max_age,
-        ui_locales,
-        display,
+        ui_locales: params.get("ui_locales").cloned(),
+        display: params.get("display").cloned(),
         acr_values: params
             .get("acr_values")
             .map(|s| s.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default(),
         login_hint: params.get("login_hint").cloned(),
-        consent_granted: None,
-        consent_denied: false,
-        created_at: Utc::now(),
-    };
-
-    complete_authorize_flow(state, headers, base_url, issuer, client, pending, parsed_rt).await
+        dpop_jkt: params.get("dpop_jkt").filter(|s| !s.is_empty()).cloned(),
+    })
 }
 
 async fn complete_authorize_flow(
@@ -542,8 +714,8 @@ async fn complete_authorize_flow(
     mut pending: PendingAuthorizeRequest,
     parsed_rt: crate::validation::ParsedResponseType,
 ) -> Response {
-    let now = Utc::now();
-    let session_opt = extract_session_id_from_headers(&headers)
+    let now = now_unix();
+    let session_opt = extract_session_id_from_headers(&headers, &state.options.session_cookie_name)
         .and_then(|sid| state.sessions.get(&sid, now));
 
     let prompt_none = pending.prompt.iter().any(|p| p == "none");
@@ -553,16 +725,15 @@ async fn complete_authorize_flow(
         .any(|p| p == "login" || p == "select_account");
     let prompt_consent = pending.prompt.iter().any(|p| p == "consent");
 
-    // Check login requirement
     let mut need_login = session_opt.is_none() || prompt_login;
     if let Some(sess) = &session_opt {
         if let Some(max_age) = pending.max_age
-            && (now - sess.subject.auth_time).num_seconds() > max_age
+            && (now - sess.subject.auth_time) > max_age
         {
             need_login = true;
         }
         if let Some(sso_lifetime) = client.user_sso_lifetime
-            && (now - sess.subject.auth_time).num_seconds() > sso_lifetime
+            && (now - sess.subject.auth_time) > sso_lifetime
         {
             need_login = true;
         }
@@ -577,8 +748,8 @@ async fn complete_authorize_flow(
         if prompt_none {
             return authorize_error_response(
                 &state,
-                &base_url,
-                &client.client_id,
+                &issuer,
+                &client,
                 &pending.redirect_uri,
                 pending.response_mode,
                 pending.state.as_deref(),
@@ -588,9 +759,9 @@ async fn complete_authorize_flow(
             )
             .await;
         }
-        // Clear prompt=login on saved request so callback won't loop once user logs in
-        pending.prompt.retain(|p| p != "login" && p != "select_account");
-        // If max_age was 0 and forced re-login, keep max_age so new login satisfies it
+        pending
+            .prompt
+            .retain(|p| p != "login" && p != "select_account");
         if let Err(e) = persist_pending_request(&state, &pending).await {
             return e.into_response();
         }
@@ -609,8 +780,8 @@ async fn complete_authorize_flow(
         let _ = state.grants.remove(&pending_key(&pending.id)).await;
         return authorize_error_response(
             &state,
-            &base_url,
-            &client.client_id,
+            &issuer,
+            &client,
             &pending.redirect_uri,
             pending.response_mode,
             pending.state.as_deref(),
@@ -621,7 +792,6 @@ async fn complete_authorize_flow(
         .await;
     }
 
-    // Check consent requirement
     let effective_scopes: Vec<String> = if let Some(granted) = &pending.consent_granted {
         granted.clone()
     } else {
@@ -643,8 +813,8 @@ async fn complete_authorize_flow(
             if prompt_none {
                 return authorize_error_response(
                     &state,
-                    &base_url,
-                    &client.client_id,
+                    &issuer,
+                    &client,
                     &pending.redirect_uri,
                     pending.response_mode,
                     pending.state.as_deref(),
@@ -672,7 +842,6 @@ async fn complete_authorize_flow(
 
     let _ = state.grants.remove(&pending_key(&pending.id)).await;
 
-    // Validate consented scopes
     let scope_str = effective_scopes.join(" ");
     let (validated_scopes, resources) =
         match validate_scopes(Some(&scope_str), &client, state.resources.as_ref(), false).await {
@@ -680,8 +849,8 @@ async fn complete_authorize_flow(
             Err(err) => {
                 return authorize_error_response(
                     &state,
-                    &base_url,
-                    &client.client_id,
+                    &issuer,
+                    &client,
                     &pending.redirect_uri,
                     pending.response_mode,
                     pending.state.as_deref(),
@@ -693,7 +862,6 @@ async fn complete_authorize_flow(
             }
         };
 
-    // Record client on user session for logout tracking
     state.sessions.add_client(&session.session_id, &client.client_id);
 
     let mut response_params: Vec<(String, String)> = Vec::new();
@@ -713,6 +881,8 @@ async fn complete_authorize_flow(
             nonce: pending.nonce.clone(),
             code_challenge: pending.code_challenge.clone(),
             code_challenge_method: pending.code_challenge_method.clone(),
+            dpop_jkt: pending.dpop_jkt.clone(),
+            resources: pending.resources.clone(),
             is_openid: validated_scopes.iter().any(|s| s == "openid"),
             description: None,
         };
@@ -730,7 +900,7 @@ async fn complete_authorize_flow(
                 client_id: client.client_id.clone(),
                 description: None,
                 creation_time: now,
-                expiration: Some(now + Duration::seconds(client.authorization_code_lifetime)),
+                expiration: Some(now + client.authorization_code_lifetime),
                 consumed_time: None,
                 data: serialized,
             })
@@ -752,6 +922,8 @@ async fn complete_authorize_flow(
                 session_id: Some(&session.session_id),
                 resources: &resources,
                 scopes: &validated_scopes,
+                resource_indicators: &pending.resources,
+                dpop_jkt: None,
                 include_static_audience: state.options.emit_static_audience_claim,
                 access_token_jwt_type: &state.options.access_token_jwt_type,
                 extra_claims: &empty,
@@ -783,6 +955,7 @@ async fn complete_authorize_flow(
                 resources: &resources,
                 scopes: &validated_scopes,
                 nonce: pending.nonce.as_deref(),
+                state: pending.state.as_deref(),
                 access_token: issued_access_token.as_deref(),
                 authorization_code: issued_code.as_deref(),
                 include_all_claims: issued_access_token.is_none() && issued_code.is_none(),
@@ -805,11 +978,29 @@ async fn complete_authorize_flow(
     if let Some(st) = &pending.state {
         response_params.push(("state".into(), st.clone()));
     }
-    if let Ok(parsed_redirect) = Url::parse(&pending.redirect_uri) {
-        let origin = parsed_redirect.origin().unicode_serialization();
+    if state.options.emit_issuer_identification_response_parameter && !pending.response_mode.is_jarm() {
+        response_params.push(("iss".into(), issuer.clone()));
+    }
+    if let Some(origin) = extract_origin(&pending.redirect_uri) {
         let salt = random_hex(8);
-        let session_state = compute_session_state(&client.client_id, &origin, &session.session_id, &salt);
+        let session_state =
+            compute_session_state(&client.client_id, &origin, &session.session_id, &salt);
         response_params.push(("session_state".into(), session_state));
+    }
+
+    if pending.response_mode.is_jarm() {
+        match create_jarm_token(&issuer, &client, &response_params, state.signing_keys.as_ref()).await {
+            Ok(jwt) => {
+                let jarm_params = vec![("response".to_owned(), jwt)];
+                return render_authorize_response(
+                    &pending.redirect_uri,
+                    pending.response_mode,
+                    &jarm_params,
+                    false,
+                );
+            }
+            Err(e) => return e.into_response(),
+        }
     }
 
     render_authorize_response(&pending.redirect_uri, pending.response_mode, &response_params, false)
@@ -819,7 +1010,7 @@ async fn persist_pending_request(
     state: &ServerState,
     pending: &PendingAuthorizeRequest,
 ) -> Result<(), crate::error::Error> {
-    let now = Utc::now();
+    let now = now_unix();
     let data = serde_json::to_string(pending)
         .map_err(|e| crate::error::Error::Store(e.to_string()))?;
     state
@@ -832,7 +1023,7 @@ async fn persist_pending_request(
             client_id: pending.client_id.clone(),
             description: None,
             creation_time: now,
-            expiration: Some(now + Duration::seconds(900)),
+            expiration: Some(now + 900),
             consumed_time: None,
             data,
         })
@@ -842,8 +1033,8 @@ async fn persist_pending_request(
 #[allow(clippy::too_many_arguments)]
 async fn authorize_error_response(
     state: &ServerState,
-    base_url: &str,
-    client_id: &str,
+    issuer: &str,
+    client: &Client,
     redirect_uri: &str,
     response_mode: ResponseMode,
     state_param: Option<&str>,
@@ -869,16 +1060,28 @@ async fn authorize_error_response(
         if let Some(st) = state_param {
             params.push(("state".into(), st.to_owned()));
         }
+        if state.options.emit_issuer_identification_response_parameter && !response_mode.is_jarm() {
+            params.push(("iss".into(), issuer.to_owned()));
+        }
+        if response_mode.is_jarm()
+            && let Ok(jwt) = create_jarm_token(issuer, client, &params, state.signing_keys.as_ref()).await
+        {
+            return render_authorize_response(
+                redirect_uri,
+                response_mode,
+                &[("response".into(), jwt)],
+                true,
+            );
+        }
         return render_authorize_response(redirect_uri, response_mode, &params, true);
     }
 
     redirect_to_error_page(
         state,
-        base_url,
         ErrorMessage {
             error: error.to_owned(),
             error_description: description.map(str::to_owned),
-            client_id: Some(client_id.to_owned()),
+            client_id: Some(client.client_id.clone()),
             redirect_uri: Some(redirect_uri.to_owned()),
             response_mode: Some(response_mode),
             ui_locales: None,
@@ -888,13 +1091,9 @@ async fn authorize_error_response(
     .await
 }
 
-async fn redirect_to_error_page(
-    state: &ServerState,
-    _base_url: &str,
-    msg: ErrorMessage,
-) -> Response {
+async fn redirect_to_error_page(state: &ServerState, msg: ErrorMessage) -> Response {
     let id = random_hex(16);
-    let now = Utc::now();
+    let now = now_unix();
     if let Ok(data) = serde_json::to_string(&msg) {
         let _ = state
             .grants
@@ -906,7 +1105,7 @@ async fn redirect_to_error_page(
                 client_id: msg.client_id.unwrap_or_default(),
                 description: None,
                 creation_time: now,
-                expiration: Some(now + Duration::seconds(300)),
+                expiration: Some(now + 300),
                 consumed_time: None,
                 data,
             })
@@ -927,16 +1126,14 @@ pub(crate) fn render_authorize_response(
     params: &[(String, String)],
     is_error: bool,
 ) -> Response {
-    let encoded: String = form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .finish();
+    let encoded = encode_form_urlencoded(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store, no-cache"));
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
 
     match mode {
-        ResponseMode::Query => {
+        ResponseMode::Query | ResponseMode::Jwt | ResponseMode::QueryJwt => {
             let sep = if redirect_uri.contains('?') { '&' } else { '?' };
             let mut target = if encoded.is_empty() {
                 redirect_uri.to_owned()
@@ -951,7 +1148,7 @@ pub(crate) fn render_authorize_response(
             }
             (StatusCode::FOUND, headers).into_response()
         }
-        ResponseMode::Fragment => {
+        ResponseMode::Fragment | ResponseMode::FragmentJwt => {
             let base = redirect_uri.split('#').next().unwrap_or(redirect_uri);
             let target = if encoded.is_empty() {
                 base.to_owned()
@@ -963,7 +1160,7 @@ pub(crate) fn render_authorize_response(
             }
             (StatusCode::FOUND, headers).into_response()
         }
-        ResponseMode::FormPost => {
+        ResponseMode::FormPost | ResponseMode::FormPostJwt => {
             let escaped_uri = html_escape(redirect_uri);
             let mut inputs = String::new();
             for (k, v) in params {
@@ -1004,32 +1201,7 @@ fn default_response_mode(grant_type: &GrantType) -> ResponseMode {
 fn is_response_mode_allowed(grant_type: &GrantType, mode: ResponseMode) -> bool {
     match grant_type {
         GrantType::AuthorizationCode => true,
-        GrantType::Implicit | GrantType::Hybrid => {
-            matches!(mode, ResponseMode::Fragment | ResponseMode::FormPost)
-        }
+        GrantType::Implicit | GrantType::Hybrid => !matches!(mode, ResponseMode::Query),
         _ => false,
     }
-}
-
-pub(crate) fn append_query_param(base: &str, key: &str, value: &str) -> String {
-    let encoded_pair: String = form_urlencoded::Serializer::new(String::new())
-        .append_pair(key, value)
-        .finish();
-    let sep = if base.contains('?') { '&' } else { '?' };
-    format!("{base}{sep}{encoded_pair}")
-}
-
-pub(crate) fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            c => out.push(c),
-        }
-    }
-    out
 }

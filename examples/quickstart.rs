@@ -1,24 +1,17 @@
 use axum::{
-    Form, Router,
-    extract::{Query, State},
+    Router,
+    extract::{RawQuery, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect},
     routing::get,
 };
 use identity_server::{
     ApiResource, ApiScope, Client, ConsentResponse, GrantType, IdentityResource, IdentityServer,
-    InteractionService, Subject, TestUser,
+    InteractionService, Subject, TestUser, util::parse_form_urlencoded,
 };
-use serde::Deserialize;
-use std::collections::HashMap;
 
-#[derive(Deserialize)]
-struct LoginForm {
-    username: String,
-    return_url: String,
-}
-
-async fn login_page(Query(q): Query<HashMap<String, String>>) -> Html<String> {
+async fn login_page(RawQuery(raw_query): RawQuery) -> Html<String> {
+    let q = parse_form_urlencoded(raw_query.as_deref().unwrap_or(""));
     let return_url = q.get("returnUrl").cloned().unwrap_or_default();
     Html(format!(
         "<form method='post' action='/account/login'>\
@@ -30,22 +23,27 @@ async fn login_page(Query(q): Query<HashMap<String, String>>) -> Html<String> {
 
 async fn login_submit(
     State(interaction): State<InteractionService>,
-    Form(form): Form<LoginForm>,
+    body: String,
 ) -> impl IntoResponse {
-    let subject = Subject::new(form.username)
+    let form = parse_form_urlencoded(&body);
+    let username = form.get("username").cloned().unwrap_or_else(|| "alice".into());
+    let return_url = form.get("return_url").cloned().unwrap_or_default();
+
+    let subject = Subject::new(username)
         .claim("name", "Alice Smith")
         .claim("email", "alice@example.com");
     let cookies = interaction.sign_in(subject).expect("sign_in");
     let mut headers = HeaderMap::new();
     cookies.apply(&mut headers);
-    headers.insert(header::LOCATION, form.return_url.parse().unwrap());
+    headers.insert(header::LOCATION, return_url.parse().unwrap());
     (StatusCode::FOUND, headers)
 }
 
 async fn consent_auto(
     State(interaction): State<InteractionService>,
-    Query(q): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
 ) -> impl IntoResponse {
+    let q = parse_form_urlencoded(raw_query.as_deref().unwrap_or(""));
     let return_url = q.get("returnUrl").cloned().unwrap_or_default();
     if let Ok(Some(ctx)) = interaction.get_authorization_context(&return_url).await {
         let _ = interaction
@@ -88,6 +86,9 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:5000")
         .await
         .expect("bind");
-    println!("IdentityServer listening on http://{}", listener.local_addr().unwrap());
+    println!(
+        "IdentityServer listening on http://{}",
+        listener.local_addr().unwrap()
+    );
     axum::serve(listener, app).await.expect("serve");
 }

@@ -1,14 +1,16 @@
 use crate::{
-    crypto::decode_jwt_header_unverified,
+    crypto::{Jwk, SigningAlgorithm, decode_jwt_header_unverified, sha256_base64url},
     error::ProtocolError,
-    models::{Client, GrantType, Resources, SecretKind},
-    stores::{ClientStore, ResourceStore},
+    models::{Client, DPoPProofInfo, GrantType, Resources, SecretKind},
+    stores::{ClientStore, DpopReplayCache, ResourceStore},
+    util::{b64_decode, b64url_decode, is_valid_absolute_uri_no_fragment, now_unix, strip_query_and_fragment, url_decode},
 };
 use axum::http::{HeaderMap, header};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::Utc;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeRequirement {
@@ -28,7 +30,12 @@ pub struct ParsedResponseType {
     pub has_id_token: bool,
 }
 
-/// Normalizes whitespace-separated `response_type` tokens (RFC 6749 / OIDC Core).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenScheme {
+    Bearer,
+    DPoP,
+}
+
 pub fn parse_response_type(raw: &str) -> Option<ParsedResponseType> {
     let mut parts: Vec<&str> = raw.split_whitespace().collect();
     if parts.is_empty() {
@@ -97,7 +104,7 @@ pub fn parse_response_type(raw: &str) -> Option<ParsedResponseType> {
     }
 }
 
-/// Extracts and validates client credentials using Basic auth, POST form body, or `private_key_jwt` (RFC 7523).
+/// Extracts and validates client credentials via Basic auth, POST form, or `private_key_jwt` (RFC 7523).
 pub async fn authenticate_client(
     headers: &HeaderMap,
     form: &HashMap<String, String>,
@@ -126,7 +133,7 @@ pub async fn authenticate_client(
         ));
     }
 
-    let now = Utc::now();
+    let now = now_unix();
 
     if let Some(jwt) = assertion {
         if assertion_type != Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer") {
@@ -190,7 +197,7 @@ pub async fn authenticate_client(
             .get("exp")
             .and_then(Value::as_i64)
             .ok_or_else(|| ProtocolError::invalid_client("client assertion missing exp"))?;
-        if exp <= now.timestamp() {
+        if exp <= now {
             return Err(ProtocolError::invalid_client("client assertion expired"));
         }
 
@@ -246,7 +253,6 @@ pub async fn authenticate_client(
     Ok(client)
 }
 
-/// Authenticates an `ApiResource` for `/connect/introspect` using Basic or POST form credentials.
 pub async fn authenticate_api_resource(
     headers: &HeaderMap,
     form: &HashMap<String, String>,
@@ -271,7 +277,7 @@ pub async fn authenticate_api_resource(
         .map_err(|e| ProtocolError::server_error(e.to_string()))?
         .ok_or_else(|| ProtocolError::invalid_client("unknown or disabled API resource"))?;
 
-    let now = Utc::now();
+    let now = now_unix();
     if !api
         .api_secrets
         .iter()
@@ -296,8 +302,7 @@ fn parse_basic_auth(headers: &HeaderMap) -> Result<Option<(String, String)>, Pro
     else {
         return Ok(None);
     };
-    let decoded = STANDARD
-        .decode(b64.trim())
+    let decoded = b64_decode(b64.trim())
         .map_err(|_| ProtocolError::invalid_client("invalid Basic auth base64"))?;
     let s = String::from_utf8(decoded)
         .map_err(|_| ProtocolError::invalid_client("invalid Basic auth UTF-8"))?;
@@ -305,47 +310,32 @@ fn parse_basic_auth(headers: &HeaderMap) -> Result<Option<(String, String)>, Pro
         .split_once(':')
         .ok_or_else(|| ProtocolError::invalid_client("malformed Basic auth credentials"))?;
 
-    // RFC 6749 §2.3.1: client_id and client_secret in Basic auth are application/x-www-form-urlencoded
-    let id = url_decode_form_component(raw_id);
-    let secret = url_decode_form_component(raw_secret);
+    let id = url_decode(raw_id);
+    let secret = url_decode(raw_secret);
     if id.is_empty() {
         return Err(ProtocolError::invalid_client("empty client_id in Basic auth"));
     }
     Ok(Some((id, secret)))
 }
 
-fn url_decode_form_component(s: &str) -> String {
-    form_urlencoded::parse(s.as_bytes())
-        .map(|(k, v)| {
-            if v.is_empty() {
-                k.into_owned()
-            } else {
-                format!("{k}={v}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 fn parse_jwt_unverified_payload(token: &str) -> Result<(String, Value), ProtocolError> {
     let mut parts = token.split('.');
     let hdr = parts
         .next()
-        .ok_or_else(|| ProtocolError::invalid_client("malformed client assertion"))?;
+        .ok_or_else(|| ProtocolError::invalid_client("malformed JWT"))?;
     let payload_b64 = parts
         .next()
-        .ok_or_else(|| ProtocolError::invalid_client("malformed client assertion"))?;
+        .ok_or_else(|| ProtocolError::invalid_client("malformed JWT"))?;
     let _sig = parts
         .next()
-        .ok_or_else(|| ProtocolError::invalid_client("malformed client assertion"))?;
+        .ok_or_else(|| ProtocolError::invalid_client("malformed JWT"))?;
     if parts.next().is_some() {
-        return Err(ProtocolError::invalid_client("malformed client assertion"));
+        return Err(ProtocolError::invalid_client("malformed JWT"));
     }
-    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .map_err(|_| ProtocolError::invalid_client("invalid client assertion payload encoding"))?;
+    let payload_bytes = b64url_decode(payload_b64)
+        .map_err(|_| ProtocolError::invalid_client("invalid JWT payload encoding"))?;
     let payload: Value = serde_json::from_slice(&payload_bytes)
-        .map_err(|_| ProtocolError::invalid_client("invalid client assertion payload JSON"))?;
+        .map_err(|_| ProtocolError::invalid_client("invalid JWT payload JSON"))?;
     Ok((hdr.to_owned(), payload))
 }
 
@@ -435,18 +425,281 @@ pub async fn validate_scopes(
     ))
 }
 
-pub fn extract_bearer_token(
+/// Validates RFC 8707 `resource` indicators against enabled API resources.
+pub async fn validate_resource_indicators(
+    requested_resources: &[String],
+    resources_store: &dyn ResourceStore,
+    granted_scopes: &[String],
+) -> Result<Vec<String>, ProtocolError> {
+    if requested_resources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = resources_store
+        .get_all_enabled_resources()
+        .await
+        .map_err(|e| ProtocolError::server_error(e.to_string()))?;
+    let scope_set: HashSet<&str> = granted_scopes.iter().map(String::as_str).collect();
+
+    let mut validated = Vec::new();
+    for res_uri in requested_resources {
+        if !is_valid_absolute_uri_no_fragment(res_uri) {
+            return Err(ProtocolError::invalid_target(format!(
+                "resource '{res_uri}' must be an absolute URI without a fragment"
+            )));
+        }
+        let matched = all.api_resources.iter().find(|api| {
+            let matches_uri = api.resource_uri.as_deref() == Some(res_uri.as_str())
+                || api.name == *res_uri;
+            let matches_scope = api.scopes.iter().any(|s| scope_set.contains(s.as_str()));
+            matches_uri && matches_scope
+        });
+        let Some(api) = matched else {
+            return Err(ProtocolError::invalid_target(format!(
+                "unknown or unauthorized resource indicator '{res_uri}'"
+            )));
+        };
+        let canonical = api.resource_uri.clone().unwrap_or_else(|| api.name.clone());
+        if !validated.contains(&canonical) {
+            validated.push(canonical);
+        }
+    }
+    Ok(validated)
+}
+
+/// Validates an RFC 9449 DPoP proof JWT from the `DPoP` HTTP header.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_dpop_proof(
+    headers: &HeaderMap,
+    expected_htm: &str,
+    expected_htu: &str,
+    access_token_for_ath: Option<&str>,
+    require_nonce: bool,
+    resource_error_on_nonce: bool,
+    replay_cache: &DpopReplayCache,
+    clock_skew_seconds: i64,
+) -> Result<Option<DPoPProofInfo>, ProtocolError> {
+    let values: Vec<_> = headers.get_all("dpop").iter().collect();
+    if values.is_empty() {
+        return Ok(None);
+    }
+    if values.len() > 1 {
+        return Err(ProtocolError::invalid_dpop_proof(
+            "multiple DPoP headers are not allowed",
+        ));
+    }
+    let proof_jwt = values[0]
+        .to_str()
+        .map_err(|_| ProtocolError::invalid_dpop_proof("invalid DPoP header encoding"))?
+        .trim();
+
+    let hdr = decode_jwt_header_unverified(proof_jwt)
+        .map_err(|e| ProtocolError::invalid_dpop_proof(e.to_string()))?;
+    if hdr.typ.as_deref() != Some("dpop+jwt") {
+        return Err(ProtocolError::invalid_dpop_proof(
+            "DPoP header typ must be 'dpop+jwt'",
+        ));
+    }
+    SigningAlgorithm::from_str(&hdr.alg)
+        .map_err(|_| ProtocolError::invalid_dpop_proof("unsupported DPoP signing algorithm"))?;
+
+    let jwk_val = hdr
+        .jwk
+        .as_ref()
+        .ok_or_else(|| ProtocolError::invalid_dpop_proof("DPoP header missing embedded jwk"))?;
+    let mut jwk = Jwk::from_public_json(jwk_val)
+        .map_err(|e| ProtocolError::invalid_dpop_proof(e.to_string()))?;
+    jwk.alg = Some(hdr.alg.clone());
+
+    let (_verified_hdr, claims) = jwk
+        .verify_jwt(proof_jwt)
+        .map_err(|e| ProtocolError::invalid_dpop_proof(e.to_string()))?;
+    let jkt = jwk
+        .thumbprint()
+        .map_err(|e| ProtocolError::invalid_dpop_proof(e.to_string()))?;
+
+    let obj = claims
+        .as_object()
+        .ok_or_else(|| ProtocolError::invalid_dpop_proof("invalid DPoP payload"))?;
+    let jti = obj
+        .get("jti")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProtocolError::invalid_dpop_proof("DPoP proof missing jti"))?;
+    let htm = obj
+        .get("htm")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ProtocolError::invalid_dpop_proof("DPoP proof missing htm"))?;
+    let htu = obj
+        .get("htu")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ProtocolError::invalid_dpop_proof("DPoP proof missing htu"))?;
+    let iat = obj
+        .get("iat")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ProtocolError::invalid_dpop_proof("DPoP proof missing iat"))?;
+
+    if !htm.eq_ignore_ascii_case(expected_htm) {
+        return Err(ProtocolError::invalid_dpop_proof("DPoP htm mismatch"));
+    }
+    if strip_query_and_fragment(htu) != strip_query_and_fragment(expected_htu) {
+        return Err(ProtocolError::invalid_dpop_proof("DPoP htu mismatch"));
+    }
+
+    let now = now_unix();
+    if (now - iat).abs() > clock_skew_seconds {
+        return Err(ProtocolError::invalid_dpop_proof("DPoP iat outside valid window"));
+    }
+
+    let nonce = obj.get("nonce").and_then(Value::as_str).map(str::to_owned);
+    if require_nonce {
+        let nonce_ok = nonce
+            .as_deref()
+            .is_some_and(|n| replay_cache.validate_nonce(n, now));
+        if !nonce_ok {
+            let fresh = replay_cache.issue_nonce(now);
+            return Err(if resource_error_on_nonce {
+                ProtocolError::use_dpop_nonce_resource(fresh)
+            } else {
+                ProtocolError::use_dpop_nonce(fresh)
+            });
+        }
+    }
+
+    if let Some(at) = access_token_for_ath {
+        let ath = obj
+            .get("ath")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProtocolError::invalid_dpop_proof("DPoP proof missing ath"))?;
+        let expected_ath = sha256_base64url(at);
+        if ath != expected_ath {
+            return Err(ProtocolError::invalid_dpop_proof("DPoP ath mismatch"));
+        }
+    }
+
+    if !replay_cache.check_and_record_jti(&jkt, jti, now, clock_skew_seconds.max(300)) {
+        return Err(ProtocolError::invalid_dpop_proof("DPoP jti replay detected"));
+    }
+
+    Ok(Some(DPoPProofInfo {
+        jkt,
+        jti: jti.to_owned(),
+        htm: htm.to_owned(),
+        htu: htu.to_owned(),
+        nonce,
+    }))
+}
+
+/// Validates RFC 9101 JWT-Secured Authorization Request (`request` parameter).
+pub fn validate_jar_request_object(
+    request_jwt: &str,
+    client: &Client,
+    expected_issuer: &str,
+    expected_authorize_url: &str,
+    strict_jar: bool,
+) -> Result<HashMap<String, String>, ProtocolError> {
+    let hdr = decode_jwt_header_unverified(request_jwt)
+        .map_err(|_| ProtocolError::invalid_request_object("malformed JAR header"))?;
+    if strict_jar
+        && let Some(typ) = &hdr.typ
+        && !typ.eq_ignore_ascii_case("oauth-authz-req+jwt")
+        && !typ.eq_ignore_ascii_case("jwt")
+    {
+        return Err(ProtocolError::invalid_request_object("invalid JAR typ header"));
+    }
+
+    let now = now_unix();
+    let mut verified = None;
+    for secret in &client.client_secrets {
+        if secret.is_expired(now) {
+            continue;
+        }
+        if let SecretKind::Jwk(jwk) = &secret.kind {
+            if let (Some(tok_kid), Some(key_kid)) = (&hdr.kid, &jwk.kid)
+                && tok_kid != key_kid
+            {
+                continue;
+            }
+            if let Ok((_, payload)) = jwk.verify_jwt(request_jwt) {
+                verified = Some(payload);
+                break;
+            }
+        }
+    }
+    let payload = verified
+        .ok_or_else(|| ProtocolError::invalid_request_object("JAR signature verification failed"))?;
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| ProtocolError::invalid_request_object("JAR payload must be a JSON object"))?;
+
+    let iss = obj
+        .get("iss")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ProtocolError::invalid_request_object("JAR missing iss"))?;
+    if iss != client.client_id {
+        return Err(ProtocolError::invalid_request_object("JAR iss does not match client_id"));
+    }
+
+    let aud_ok = match obj.get("aud") {
+        Some(Value::String(s)) => s == expected_issuer || s == expected_authorize_url,
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|s| s == expected_issuer || s == expected_authorize_url),
+        _ => !strict_jar,
+    };
+    if !aud_ok {
+        return Err(ProtocolError::invalid_request_object("JAR invalid audience"));
+    }
+
+    if let Some(exp) = obj.get("exp").and_then(Value::as_i64) {
+        if exp <= now {
+            return Err(ProtocolError::invalid_request_object("JAR request object expired"));
+        }
+    } else if strict_jar {
+        return Err(ProtocolError::invalid_request_object("JAR missing exp"));
+    }
+
+    if let Some(nbf) = obj.get("nbf").and_then(Value::as_i64)
+        && nbf > now + 60
+    {
+        return Err(ProtocolError::invalid_request_object("JAR request object not yet valid"));
+    }
+
+    if let Some(cid) = obj.get("client_id").and_then(Value::as_str)
+        && cid != client.client_id
+    {
+        return Err(ProtocolError::invalid_request_object("JAR client_id mismatch"));
+    }
+
+    let mut out = HashMap::new();
+    for (k, v) in obj {
+        if let Some(s) = v.as_str() {
+            out.insert(k.clone(), s.to_owned());
+        } else if let Some(n) = v.as_i64() {
+            out.insert(k.clone(), n.to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub fn extract_access_token_and_scheme(
     headers: &HeaderMap,
     form: Option<&HashMap<String, String>>,
-) -> Result<String, ProtocolError> {
+) -> Result<(TokenScheme, String), ProtocolError> {
     if let Some(auth) = headers.get(header::AUTHORIZATION) {
         let s = auth
             .to_str()
             .map_err(|_| ProtocolError::invalid_token("invalid Authorization header"))?;
+        if let Some(tok) = s.strip_prefix("DPoP ").or_else(|| s.strip_prefix("dpop ")) {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                return Ok((TokenScheme::DPoP, trimmed.to_owned()));
+            }
+        }
         if let Some(tok) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
             let trimmed = tok.trim();
             if !trimmed.is_empty() {
-                return Ok(trimmed.to_owned());
+                return Ok((TokenScheme::Bearer, trimmed.to_owned()));
             }
         }
     }
@@ -454,7 +707,14 @@ pub fn extract_bearer_token(
         && let Some(tok) = f.get("access_token")
         && !tok.trim().is_empty()
     {
-        return Ok(tok.trim().to_owned());
+        return Ok((TokenScheme::Bearer, tok.trim().to_owned()));
     }
-    Err(ProtocolError::invalid_token("missing bearer access token"))
+    Err(ProtocolError::invalid_token("missing access token"))
+}
+
+pub fn extract_bearer_token(
+    headers: &HeaderMap,
+    form: Option<&HashMap<String, String>>,
+) -> Result<String, ProtocolError> {
+    extract_access_token_and_scheme(headers, form).map(|(_, t)| t)
 }

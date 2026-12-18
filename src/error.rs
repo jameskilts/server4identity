@@ -1,33 +1,67 @@
+use crate::util::json_response;
 use axum::{
-    Json,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum Error {
-    #[error("configuration error: {0}")]
     Config(String),
-    #[error("crypto error: {0}")]
     Crypto(String),
-    #[error("store error: {0}")]
     Store(String),
-    #[error("invalid grant types: {0}")]
     InvalidGrantTypes(String),
-    #[error("protocol error: {0}")]
-    Protocol(#[from] ProtocolError),
+    Protocol(ProtocolError),
 }
 
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{error}{}", description.as_deref().map(|d| format!(": {d}")).unwrap_or_default())]
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(s) => write!(f, "configuration error: {s}"),
+            Self::Crypto(s) => write!(f, "crypto error: {s}"),
+            Self::Store(s) => write!(f, "store error: {s}"),
+            Self::InvalidGrantTypes(s) => write!(f, "invalid grant types: {s}"),
+            Self::Protocol(p) => write!(f, "protocol error: {p}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Protocol(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+impl From<ProtocolError> for Error {
+    fn from(value: ProtocolError) -> Self {
+        Self::Protocol(value)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ProtocolError {
     pub status: StatusCode,
     pub error: Cow<'static, str>,
     pub description: Option<String>,
     pub www_authenticate: Option<String>,
+    pub dpop_nonce: Option<String>,
 }
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.error)?;
+        if let Some(d) = &self.description {
+            write!(f, ": {d}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ProtocolError {}
 
 #[derive(Serialize)]
 struct ErrorBody<'a> {
@@ -47,6 +81,7 @@ impl ProtocolError {
             error: error.into(),
             description: description.into(),
             www_authenticate: None,
+            dpop_nonce: None,
         }
     }
 
@@ -118,14 +153,71 @@ impl ProtocolError {
         Self::new(StatusCode::BAD_REQUEST, "unsupported_token_type", Some(desc.into()))
     }
 
+    pub fn invalid_target(desc: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_target", Some(desc.into()))
+    }
+
+    pub fn invalid_dpop_proof(desc: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_dpop_proof", Some(desc.into()))
+    }
+
+    pub fn use_dpop_nonce(nonce: impl Into<String>) -> Self {
+        let n = nonce.into();
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: Cow::Borrowed("use_dpop_nonce"),
+            description: Some("DPoP nonce required or expired.".into()),
+            www_authenticate: None,
+            dpop_nonce: Some(n),
+        }
+    }
+
+    pub fn use_dpop_nonce_resource(nonce: impl Into<String>) -> Self {
+        let n = nonce.into();
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            error: Cow::Borrowed("use_dpop_nonce"),
+            description: Some("DPoP nonce required or expired.".into()),
+            www_authenticate: Some(r#"DPoP error="use_dpop_nonce""#.into()),
+            dpop_nonce: Some(n),
+        }
+    }
+
+    pub fn invalid_request_object(desc: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request_object", Some(desc.into()))
+    }
+
+    pub fn invalid_request_uri(desc: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request_uri", Some(desc.into()))
+    }
+
     pub fn invalid_token(desc: impl Into<String>) -> Self {
         let d = desc.into();
-        let www = format!(r#"Bearer error="invalid_token", error_description="{}""#, d.replace('"', "'"));
+        let www = format!(
+            r#"Bearer error="invalid_token", error_description="{}""#,
+            d.replace('"', "'")
+        );
         Self {
             status: StatusCode::UNAUTHORIZED,
             error: Cow::Borrowed("invalid_token"),
             description: Some(d),
             www_authenticate: Some(www),
+            dpop_nonce: None,
+        }
+    }
+
+    pub fn invalid_dpop_token(desc: impl Into<String>) -> Self {
+        let d = desc.into();
+        let www = format!(
+            r#"DPoP error="invalid_token", error_description="{}""#,
+            d.replace('"', "'")
+        );
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            error: Cow::Borrowed("invalid_token"),
+            description: Some(d),
+            www_authenticate: Some(www),
+            dpop_nonce: None,
         }
     }
 
@@ -137,6 +229,7 @@ impl ProtocolError {
             error: Cow::Borrowed("insufficient_scope"),
             description: Some(format!("Insufficient scope: {s}")),
             www_authenticate: Some(www),
+            dpop_nonce: None,
         }
     }
 
@@ -165,13 +258,21 @@ impl IntoResponse for ProtocolError {
         {
             headers.insert(header::WWW_AUTHENTICATE, val);
         }
+        if let Some(nonce) = &self.dpop_nonce
+            && let Ok(val) = HeaderValue::from_str(nonce)
+        {
+            headers.insert(
+                axum::http::header::HeaderName::from_static("dpop-nonce"),
+                val,
+            );
+        }
 
         let body = ErrorBody {
             error: &self.error,
             error_description: self.description.as_deref(),
         };
 
-        (self.status, headers, Json(body)).into_response()
+        json_response(self.status, headers, &body)
     }
 }
 

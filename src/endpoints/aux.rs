@@ -1,29 +1,34 @@
 use crate::{
     crypto::{random_handle, random_user_code},
-    endpoints::authorize::{append_query_param, html_escape},
     error::ProtocolError,
     interaction::{
-        InteractionService, device_code_key, device_user_key, extract_session_id_from_headers,
-        logout_key,
+        InteractionService, ciba_key, device_code_key, device_user_key,
+        extract_session_id_from_headers, logout_key,
     },
     models::{
-        DeviceCodeData, GrantFilter, GrantType, LogoutMessage, PersistedGrant, Subject,
-        grant_types_store,
+        BackchannelAuthRequestData, DeviceCodeData, GrantFilter, GrantType, LogoutMessage,
+        PersistedGrant, Subject, grant_types_store,
     },
     server::ServerState,
     stores::ProfileDataContext,
-    tokens::{effective_subject_id, revoke_tokens_for_session, validate_access_token, validate_jwt},
+    tokens::{
+        effective_subject_id, revoke_tokens_for_session, validate_access_token, validate_jwt,
+        validate_presented_access_token,
+    },
+    util::{
+        append_query_param, html_escape, json_response, now_unix, parse_form_urlencoded,
+        parse_form_urlencoded_multi,
+    },
     validation::{
-        authenticate_api_resource, authenticate_client, extract_bearer_token, validate_scopes,
+        authenticate_api_resource, authenticate_client, extract_access_token_and_scheme,
+        validate_resource_indicators, validate_scopes,
     },
 };
 use axum::{
-    Form, Json,
-    extract::{Query, State},
+    extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
-use chrono::{Duration, Utc};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
@@ -32,39 +37,48 @@ use std::{
 };
 
 // -----------------------------------------------------------------------------
-// UserInfo Endpoint (OIDC Core 1.0 §5.3)
+// UserInfo Endpoint (OIDC Core 1.0 §5.3 + RFC 9449 DPoP)
 // -----------------------------------------------------------------------------
 
 pub async fn userinfo_get(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ProtocolError> {
-    process_userinfo(state, headers, None).await
+    process_userinfo(state, headers, "GET", None).await
 }
 
 pub async fn userinfo_post(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Form(form): Form<HashMap<String, String>>,
+    body: String,
 ) -> Result<impl IntoResponse, ProtocolError> {
-    process_userinfo(state, headers, Some(form)).await
+    let form = parse_form_urlencoded(&body);
+    process_userinfo(state, headers, "POST", Some(form)).await
 }
 
 async fn process_userinfo(
     state: Arc<ServerState>,
     headers: HeaderMap,
+    method: &str,
     form: Option<HashMap<String, String>>,
 ) -> Result<impl IntoResponse, ProtocolError> {
     let base_url = state.resolve_base_url(&headers);
     let issuer = state.resolve_issuer(&base_url);
-    let token = extract_bearer_token(&headers, form.as_ref())?;
+    let userinfo_url = format!("{base_url}/connect/userinfo");
+    let (scheme, token) = extract_access_token_and_scheme(&headers, form.as_ref())?;
 
-    let validation = validate_access_token(
+    let validation = validate_presented_access_token(
+        scheme,
         &token,
+        &headers,
+        method,
+        &userinfo_url,
         &issuer,
         state.signing_keys.as_ref(),
         state.grants.as_ref(),
         state.clients.as_ref(),
+        &state.dpop_cache,
+        state.options.dpop_clock_skew_seconds,
     )
     .await?;
 
@@ -90,7 +104,7 @@ async fn process_userinfo(
     }
     let subject = Subject {
         subject_id: subject_id.clone(),
-        auth_time: Utc::now(),
+        auth_time: now_unix(),
         idp: validation
             .claims
             .get("idp")
@@ -148,7 +162,7 @@ async fn process_userinfo(
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok((resp_headers, Json(Value::Object(out))))
+    Ok(json_response(StatusCode::OK, resp_headers, &Value::Object(out)))
 }
 
 // -----------------------------------------------------------------------------
@@ -158,8 +172,9 @@ async fn process_userinfo(
 pub async fn introspect(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Form(form): Form<HashMap<String, String>>,
+    body: String,
 ) -> Result<impl IntoResponse, ProtocolError> {
+    let form = parse_form_urlencoded(&body);
     let api = authenticate_api_resource(&headers, &form, state.resources.as_ref()).await?;
     let token = form
         .get("token")
@@ -169,7 +184,7 @@ pub async fn introspect(
     let base_url = state.resolve_base_url(&headers);
     let issuer = state.resolve_issuer(&base_url);
 
-    let mut body = Map::new();
+    let mut resp_body = Map::new();
     let Ok(validation) = validate_access_token(
         token,
         &issuer,
@@ -179,11 +194,10 @@ pub async fn introspect(
     )
     .await
     else {
-        body.insert("active".into(), Value::Bool(false));
-        return Ok(Json(Value::Object(body)));
+        resp_body.insert("active".into(), Value::Bool(false));
+        return Ok(json_response(StatusCode::OK, HeaderMap::new(), &Value::Object(resp_body)));
     };
 
-    // Scope isolation: API resource can only introspect tokens containing at least one of its scopes
     let api_scopes: HashSet<&str> = api.scopes.iter().map(String::as_str).collect();
     let visible_scopes: Vec<String> = validation
         .scopes
@@ -193,18 +207,18 @@ pub async fn introspect(
         .collect();
 
     if visible_scopes.is_empty() {
-        body.insert("active".into(), Value::Bool(false));
-        return Ok(Json(Value::Object(body)));
+        resp_body.insert("active".into(), Value::Bool(false));
+        return Ok(json_response(StatusCode::OK, HeaderMap::new(), &Value::Object(resp_body)));
     }
 
     for (k, v) in validation.claims {
         if k != "scope" {
-            body.insert(k, v);
+            resp_body.insert(k, v);
         }
     }
-    body.insert("active".into(), Value::Bool(true));
-    body.insert("scope".into(), Value::String(visible_scopes.join(" ")));
-    Ok(Json(Value::Object(body)))
+    resp_body.insert("active".into(), Value::Bool(true));
+    resp_body.insert("scope".into(), Value::String(visible_scopes.join(" ")));
+    Ok(json_response(StatusCode::OK, HeaderMap::new(), &Value::Object(resp_body)))
 }
 
 // -----------------------------------------------------------------------------
@@ -214,8 +228,9 @@ pub async fn introspect(
 pub async fn revocation(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Form(form): Form<HashMap<String, String>>,
+    body: String,
 ) -> Result<impl IntoResponse, ProtocolError> {
+    let form = parse_form_urlencoded(&body);
     let base_url = state.resolve_base_url(&headers);
     let issuer = state.resolve_issuer(&base_url);
     let expected_audiences = vec![format!("{base_url}/connect/revocation"), issuer];
@@ -299,7 +314,6 @@ async fn revoke_refresh_token(
             .remove(token)
             .await
             .map_err(|e| ProtocolError::server_error(e.to_string()))?;
-        // Cascade revoke reference access tokens issued for the same subject + client
         if let Some(sub) = grant.subject_id {
             state
                 .grants
@@ -333,8 +347,9 @@ struct DeviceAuthorizationResponse {
 pub async fn device_authorization(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Form(form): Form<HashMap<String, String>>,
+    body: String,
 ) -> Result<impl IntoResponse, ProtocolError> {
+    let form = parse_form_urlencoded(&body);
     let base_url = state.resolve_base_url(&headers);
     let issuer = state.resolve_issuer(&base_url);
     let expected_audiences = vec![format!("{base_url}/connect/deviceauthorization"), issuer];
@@ -354,7 +369,7 @@ pub async fn device_authorization(
 
     let device_code = random_handle(32);
     let user_code = random_user_code();
-    let now = Utc::now();
+    let now = now_unix();
     let lifetime = client.device_code_lifetime;
     let interval = state.options.device_flow.interval_seconds;
 
@@ -376,7 +391,7 @@ pub async fn device_authorization(
 
     let serialized =
         serde_json::to_string(&data).map_err(|e| ProtocolError::server_error(e.to_string()))?;
-    let exp = Some(now + Duration::seconds(lifetime));
+    let exp = Some(now + lifetime);
 
     state
         .grants
@@ -433,16 +448,145 @@ pub async fn device_authorization(
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok((
+    Ok(json_response(
+        StatusCode::OK,
         resp_headers,
-        Json(DeviceAuthorizationResponse {
+        &DeviceAuthorizationResponse {
             device_code,
             user_code,
             verification_uri,
             verification_uri_complete,
             expires_in: lifetime,
             interval,
-        }),
+        },
+    ))
+}
+
+// -----------------------------------------------------------------------------
+// CIBA Backchannel Authentication Endpoint (OIDC CIBA Core 1.0)
+// -----------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct CibaResponse {
+    auth_req_id: String,
+    expires_in: i64,
+    interval: i64,
+}
+
+pub async fn ciba_backchannel_auth(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Result<impl IntoResponse, ProtocolError> {
+    let pairs = parse_form_urlencoded_multi(&body);
+    let mut form = HashMap::new();
+    let mut requested_resources = Vec::new();
+    for (k, v) in pairs {
+        if k == "resource" && !v.is_empty() {
+            requested_resources.push(v);
+        } else {
+            form.insert(k, v);
+        }
+    }
+
+    let base_url = state.resolve_base_url(&headers);
+    let issuer = state.resolve_issuer(&base_url);
+    let expected_audiences = vec![format!("{base_url}/connect/ciba"), issuer.clone()];
+
+    let client =
+        authenticate_client(&headers, &form, state.clients.as_ref(), &expected_audiences).await?;
+    if !client.allowed_grant_types.contains(&GrantType::Ciba) {
+        return Err(ProtocolError::unauthorized_client(
+            "client is not authorized for CIBA grant",
+        ));
+    }
+
+    let raw_scope = form.get("scope").map(String::as_str);
+    let (scopes, _) =
+        validate_scopes(raw_scope, &client, state.resources.as_ref(), false).await?;
+    if !scopes.iter().any(|s| s == "openid") {
+        return Err(ProtocolError::invalid_scope("CIBA requests require 'openid' scope"));
+    }
+
+    let resources =
+        validate_resource_indicators(&requested_resources, state.resources.as_ref(), &scopes).await?;
+
+    let mut login_hint = form.get("login_hint").filter(|s| !s.is_empty()).cloned();
+    if login_hint.is_none()
+        && let Some(id_hint) = form.get("id_token_hint").filter(|s| !s.is_empty())
+        && let Ok(res) = validate_jwt(
+            id_hint,
+            &issuer,
+            false,
+            state.signing_keys.as_ref(),
+            state.clients.as_ref(),
+        )
+        .await
+    {
+        login_hint = res.subject_id;
+    }
+    if login_hint.is_none() && !form.get("login_hint_token").is_some_and(|s| !s.is_empty()) {
+        return Err(ProtocolError::invalid_request(
+            "one of login_hint, id_token_hint, or login_hint_token is required",
+        ));
+    }
+
+    let now = now_unix();
+    let requested_expiry = form
+        .get("requested_expiry")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(client.ciba_lifetime)
+        .min(client.ciba_lifetime);
+    let interval = state.options.ciba_interval_seconds;
+    let auth_req_id = random_handle(24);
+
+    let data = BackchannelAuthRequestData {
+        auth_req_id: auth_req_id.clone(),
+        client_id: client.client_id.clone(),
+        requested_scopes: scopes,
+        authorized_scopes: Vec::new(),
+        resources,
+        binding_message: form.get("binding_message").filter(|s| !s.is_empty()).cloned(),
+        login_hint,
+        subject: None,
+        is_completed: false,
+        is_denied: false,
+        creation_time: now,
+        expires_at: now + requested_expiry,
+        interval,
+        last_polled_at: None,
+    };
+
+    let serialized =
+        serde_json::to_string(&data).map_err(|e| ProtocolError::server_error(e.to_string()))?;
+    state
+        .grants
+        .store(PersistedGrant {
+            key: ciba_key(&auth_req_id),
+            grant_type: grant_types_store::CIBA_REQUEST.into(),
+            subject_id: None,
+            session_id: None,
+            client_id: client.client_id,
+            description: None,
+            creation_time: now,
+            expiration: Some(now + requested_expiry),
+            consumed_time: None,
+            data: serialized,
+        })
+        .await
+        .map_err(|e| ProtocolError::server_error(e.to_string()))?;
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(json_response(
+        StatusCode::OK,
+        resp_headers,
+        &CibaResponse {
+            auth_req_id,
+            expires_in: requested_expiry,
+            interval,
+        },
     ))
 }
 
@@ -453,16 +597,18 @@ pub async fn device_authorization(
 pub async fn end_session_get(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
 ) -> Response {
+    let params = parse_form_urlencoded(raw_query.as_deref().unwrap_or(""));
     process_end_session(state, headers, params).await
 }
 
 pub async fn end_session_post(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Form(params): Form<HashMap<String, String>>,
+    body: String,
 ) -> Response {
+    let params = parse_form_urlencoded(&body);
     process_end_session(state, headers, params).await
 }
 
@@ -473,13 +619,14 @@ async fn process_end_session(
 ) -> Response {
     let base_url = state.resolve_base_url(&headers);
     let issuer = state.resolve_issuer(&base_url);
-    let now = Utc::now();
+    let now = now_unix();
 
-    let session_opt = extract_session_id_from_headers(&headers)
+    let session_opt = extract_session_id_from_headers(&headers, &state.options.session_cookie_name)
         .and_then(|sid| state.sessions.get(&sid, now));
 
     let mut validated_client_id: Option<String> = None;
-    let mut validated_subject_id: Option<String> = session_opt.as_ref().map(|s| s.subject.subject_id.clone());
+    let mut validated_subject_id: Option<String> =
+        session_opt.as_ref().map(|s| s.subject.subject_id.clone());
     let mut validated_post_logout_uri: Option<String> = None;
 
     if let Some(id_token_hint) = params.get("id_token_hint").filter(|s| !s.is_empty())
@@ -540,7 +687,7 @@ async fn process_end_session(
                 client_id: msg.client_id.clone().unwrap_or_default(),
                 description: None,
                 creation_time: now,
-                expiration: Some(now + Duration::seconds(600)),
+                expiration: Some(now + 600),
                 consumed_time: None,
                 data,
             })
@@ -579,8 +726,9 @@ async fn process_end_session(
 
 pub async fn end_session_callback(
     State(state): State<Arc<ServerState>>,
-    Query(params): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
 ) -> Response {
+    let params = parse_form_urlencoded(raw_query.as_deref().unwrap_or(""));
     let Some(end_session_id) = params.get("endSessionId").filter(|s| !s.is_empty()) else {
         return Html("<html><body>Signed out.</body></html>".to_owned()).into_response();
     };
@@ -646,39 +794,42 @@ pub async fn end_session_callback(
     (headers, Html(html)).into_response()
 }
 
-pub async fn check_session() -> impl IntoResponse {
-    let html = r#"<!DOCTYPE html>
+pub async fn check_session(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let cookie_name = html_escape(&state.options.session_state_cookie_name);
+    let html = format!(
+        r#"<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8" /><title>Check Session</title></head>
 <body>
 <script>
-function getCookie(name) {
+function getCookie(name) {{
   var value = "; " + document.cookie;
   var parts = value.split("; " + name + "=");
   if (parts.length === 2) return parts.pop().split(";").shift();
   return "";
-}
-async function sha256Hex(str) {
+}}
+async function sha256Hex(str) {{
   var buf = new TextEncoder().encode(str);
   var hash = await crypto.subtle.digest("SHA-256", buf);
   return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, "0")).join("");
-}
-window.addEventListener("message", async function(e) {
+}}
+window.addEventListener("message", async function(e) {{
   if (typeof e.data !== "string") return;
   var parts = e.data.split(" ");
-  if (parts.length !== 2) { e.source.postMessage("error", e.origin); return; }
+  if (parts.length !== 2) {{ e.source.postMessage("error", e.origin); return; }}
   var clientId = parts[0];
   var sessionState = parts[1];
   var stateParts = sessionState.split(".");
-  if (stateParts.length !== 2) { e.source.postMessage("error", e.origin); return; }
+  if (stateParts.length !== 2) {{ e.source.postMessage("error", e.origin); return; }}
   var salt = stateParts[1];
-  var sid = getCookie("idsrv.session.state");
-  if (!sid) { e.source.postMessage("changed", e.origin); return; }
+  var sid = getCookie("{cookie_name}");
+  if (!sid) {{ e.source.postMessage("changed", e.origin); return; }}
   var calculated = (await sha256Hex(clientId + " " + e.origin + " " + sid + " " + salt)) + "." + salt;
   e.source.postMessage(calculated === sessionState ? "unchanged" : "changed", e.origin);
-}, false);
+}}, false);
 </script>
 </body>
-</html>"#;
+</html>"#
+    );
     Html(html)
 }

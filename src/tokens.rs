@@ -8,11 +8,13 @@ use crate::{
         AccessTokenType, Client, GrantFilter, PersistedGrant, ReferenceTokenData,
         RefreshTokenData, Resources, Subject, TokenExpiration, TokenUsage, grant_types_store,
     },
-    stores::{PersistedGrantStore, ProfileDataContext, ProfileService, select_signing_key},
+    stores::{DpopReplayCache, PersistedGrantStore, ProfileDataContext, ProfileService, select_signing_key},
+    util::now_unix,
+    validation::{TokenScheme, validate_dpop_proof},
 };
-use chrono::{Duration, Utc};
+use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
@@ -24,6 +26,7 @@ pub struct TokenValidationResult {
     pub session_id: Option<String>,
     pub scopes: Vec<String>,
     pub audiences: Vec<String>,
+    pub cnf_jkt: Option<String>,
     pub claims: BTreeMap<String, Value>,
     pub expires_at: Option<i64>,
     pub issued_at: Option<i64>,
@@ -49,6 +52,8 @@ pub struct AccessTokenRequest<'a> {
     pub session_id: Option<&'a str>,
     pub resources: &'a Resources,
     pub scopes: &'a [String],
+    pub resource_indicators: &'a [String],
+    pub dpop_jkt: Option<&'a str>,
     pub include_static_audience: bool,
     pub access_token_jwt_type: &'a str,
     pub extra_claims: &'a BTreeMap<String, Value>,
@@ -63,6 +68,7 @@ pub struct IdentityTokenRequest<'a> {
     pub resources: &'a Resources,
     pub scopes: &'a [String],
     pub nonce: Option<&'a str>,
+    pub state: Option<&'a str>,
     pub access_token: Option<&'a str>,
     pub authorization_code: Option<&'a str>,
     pub include_all_claims: bool,
@@ -74,25 +80,28 @@ pub async fn create_access_token(
     grants: &dyn PersistedGrantStore,
     profile: &dyn ProfileService,
 ) -> Result<(String, BTreeMap<String, Value>), Error> {
-    let now = Utc::now();
-    let exp = now + Duration::seconds(req.client.access_token_lifetime);
+    let now = now_unix();
+    let exp = now + req.client.access_token_lifetime;
 
-    let mut audiences: BTreeSet<String> = req
-        .resources
-        .api_resources
-        .iter()
-        .map(|r| r.name.clone())
-        .collect();
-    if req.include_static_audience {
+    let mut audiences: BTreeSet<String> = if !req.resource_indicators.is_empty() {
+        req.resource_indicators.iter().cloned().collect()
+    } else {
+        req.resources
+            .api_resources
+            .iter()
+            .map(|r| r.resource_uri.clone().unwrap_or_else(|| r.name.clone()))
+            .collect()
+    };
+    if req.include_static_audience && req.resource_indicators.is_empty() {
         let base = req.issuer.trim_end_matches('/');
         audiences.insert(format!("{base}/resources"));
     }
 
     let mut claims = Map::new();
     claims.insert("iss".into(), Value::String(req.issuer.into()));
-    claims.insert("nbf".into(), Value::Number(now.timestamp().into()));
-    claims.insert("iat".into(), Value::Number(now.timestamp().into()));
-    claims.insert("exp".into(), Value::Number(exp.timestamp().into()));
+    claims.insert("nbf".into(), Value::Number(now.into()));
+    claims.insert("iat".into(), Value::Number(now.into()));
+    claims.insert("exp".into(), Value::Number(exp.into()));
     claims.insert("client_id".into(), Value::String(req.client.client_id.clone()));
 
     if !audiences.is_empty() {
@@ -116,15 +125,16 @@ pub async fn create_access_token(
         claims.insert("sid".into(), Value::String(sid.into()));
     }
 
+    if let Some(jkt) = req.dpop_jkt {
+        claims.insert("cnf".into(), json!({ "jkt": jkt }));
+    }
+
     let mut stored_claims = BTreeMap::new();
 
     if let Some(sub) = req.subject {
         let subject_id = effective_subject_id(sub, req.client);
         claims.insert("sub".into(), Value::String(subject_id.clone()));
-        claims.insert(
-            "auth_time".into(),
-            Value::Number(sub.auth_time.timestamp().into()),
-        );
+        claims.insert("auth_time".into(), Value::Number(sub.auth_time.into()));
         claims.insert("idp".into(), Value::String(sub.idp.clone()));
         claims.insert(
             "amr".into(),
@@ -211,6 +221,7 @@ pub async fn create_access_token(
                 client_id: req.client.client_id.clone(),
                 audiences: audiences.into_iter().collect(),
                 scopes: req.scopes.to_vec(),
+                dpop_jkt: req.dpop_jkt.map(str::to_owned),
                 subject: req.subject.cloned(),
                 session_id: req.session_id.map(str::to_owned),
                 claims: stored_claims.clone(),
@@ -244,21 +255,18 @@ pub async fn create_identity_token(
     profile: &dyn ProfileService,
 ) -> Result<String, Error> {
     let key = select_signing_key(state_keys, &req.client.allowed_signing_algorithms).await?;
-    let now = Utc::now();
-    let exp = now + Duration::seconds(req.client.identity_token_lifetime);
+    let now = now_unix();
+    let exp = now + req.client.identity_token_lifetime;
     let sub_id = effective_subject_id(req.subject, req.client);
 
     let mut claims = Map::new();
     claims.insert("iss".into(), Value::String(req.issuer.into()));
     claims.insert("sub".into(), Value::String(sub_id));
     claims.insert("aud".into(), Value::String(req.client.client_id.clone()));
-    claims.insert("nbf".into(), Value::Number(now.timestamp().into()));
-    claims.insert("iat".into(), Value::Number(now.timestamp().into()));
-    claims.insert("exp".into(), Value::Number(exp.timestamp().into()));
-    claims.insert(
-        "auth_time".into(),
-        Value::Number(req.subject.auth_time.timestamp().into()),
-    );
+    claims.insert("nbf".into(), Value::Number(now.into()));
+    claims.insert("iat".into(), Value::Number(now.into()));
+    claims.insert("exp".into(), Value::Number(exp.into()));
+    claims.insert("auth_time".into(), Value::Number(req.subject.auth_time.into()));
     claims.insert("idp".into(), Value::String(req.subject.idp.clone()));
     claims.insert(
         "amr".into(),
@@ -281,6 +289,12 @@ pub async fn create_identity_token(
         claims.insert(
             "c_hash".into(),
             Value::String(create_hash_claim(code, key.alg())),
+        );
+    }
+    if let Some(st) = req.state {
+        claims.insert(
+            "s_hash".into(),
+            Value::String(create_hash_claim(st, key.alg())),
         );
     }
 
@@ -309,6 +323,32 @@ pub async fn create_identity_token(
     key.sign_jwt("JWT", &Value::Object(claims))
 }
 
+/// Creates a JARM (JWT Secured Authorization Response Mode) signed response JWT.
+pub async fn create_jarm_token(
+    issuer: &str,
+    client: &Client,
+    params: &[(String, String)],
+    state_keys: &dyn crate::stores::SigningKeyStore,
+) -> Result<String, Error> {
+    let key = select_signing_key(state_keys, &client.allowed_signing_algorithms).await?;
+    let now = now_unix();
+    let mut claims = Map::new();
+    claims.insert("iss".into(), Value::String(issuer.into()));
+    claims.insert("aud".into(), Value::String(client.client_id.clone()));
+    claims.insert("iat".into(), Value::Number(now.into()));
+    claims.insert("exp".into(), Value::Number((now + 300).into()));
+    for (k, v) in params {
+        if k == "expires_in"
+            && let Ok(n) = v.parse::<i64>()
+        {
+            claims.insert(k.clone(), Value::Number(n.into()));
+            continue;
+        }
+        claims.insert(k.clone(), Value::String(v.clone()));
+    }
+    key.sign_jwt("JWT", &Value::Object(claims))
+}
+
 pub async fn create_logout_token(
     issuer: &str,
     client: &Client,
@@ -322,14 +362,14 @@ pub async fn create_logout_token(
         ));
     }
     let key = select_signing_key(state_keys, &client.allowed_signing_algorithms).await?;
-    let now = Utc::now();
-    let exp = now + Duration::seconds(client.identity_token_lifetime);
+    let now = now_unix();
+    let exp = now + client.identity_token_lifetime;
 
     let mut claims = Map::new();
     claims.insert("iss".into(), Value::String(issuer.into()));
     claims.insert("aud".into(), Value::String(client.client_id.clone()));
-    claims.insert("iat".into(), Value::Number(now.timestamp().into()));
-    claims.insert("exp".into(), Value::Number(exp.timestamp().into()));
+    claims.insert("iat".into(), Value::Number(now.into()));
+    claims.insert("exp".into(), Value::Number(exp.into()));
     claims.insert("jti".into(), Value::String(random_hex(16)));
     if let Some(sub) = subject_id {
         claims.insert("sub".into(), Value::String(sub.into()));
@@ -347,23 +387,26 @@ pub async fn create_logout_token(
     key.sign_jwt("logout+jwt", &Value::Object(claims))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_refresh_token(
     client: &Client,
     subject: &Subject,
     session_id: Option<&str>,
     scopes: &[String],
+    resources: &[String],
+    dpop_jkt: Option<&str>,
     access_token_claims: &BTreeMap<String, Value>,
     grants: &dyn PersistedGrantStore,
 ) -> Result<String, Error> {
-    let now = Utc::now();
+    let now = now_unix();
     let lifetime = match client.refresh_token_expiration {
         TokenExpiration::Absolute => client.absolute_refresh_token_lifetime,
         TokenExpiration::Sliding => client
             .sliding_refresh_token_lifetime
             .min(client.absolute_refresh_token_lifetime),
     };
-    let absolute_exp = now + Duration::seconds(client.absolute_refresh_token_lifetime);
-    let exp = (now + Duration::seconds(lifetime)).min(absolute_exp);
+    let absolute_exp = now + client.absolute_refresh_token_lifetime;
+    let exp = (now + lifetime).min(absolute_exp);
 
     let handle = random_handle(32);
     let data = RefreshTokenData {
@@ -374,6 +417,8 @@ pub async fn create_refresh_token(
         subject: subject.clone(),
         session_id: session_id.map(str::to_owned),
         scopes: scopes.to_vec(),
+        resources: resources.to_vec(),
+        dpop_jkt: dpop_jkt.map(str::to_owned),
         access_token_claims: access_token_claims.clone(),
         version: 1,
     };
@@ -416,13 +461,12 @@ pub async fn consume_or_update_refresh_token(
     }
     if grant.client_id != client.client_id {
         if client.refresh_token_usage == TokenUsage::OneTimeOnly {
-            // Restore if another client tried using it
             let _ = grants.store(grant).await;
         }
         return Err(ProtocolError::invalid_grant("refresh token belongs to another client"));
     }
 
-    let now = Utc::now();
+    let now = now_unix();
     if grant.expiration.is_some_and(|exp| exp <= now) {
         if client.refresh_token_usage == TokenUsage::ReUse {
             let _ = grants.remove(handle).await;
@@ -446,10 +490,7 @@ pub async fn consume_or_update_refresh_token(
 
     let new_exp = match client.refresh_token_expiration {
         TokenExpiration::Absolute => data.absolute_expiration,
-        TokenExpiration::Sliding => {
-            let candidate = now + Duration::seconds(client.sliding_refresh_token_lifetime);
-            candidate.min(data.absolute_expiration)
-        }
+        TokenExpiration::Sliding => (now + client.sliding_refresh_token_lifetime).min(data.absolute_expiration),
     };
 
     data.version = data.version.saturating_add(1);
@@ -518,7 +559,7 @@ pub async fn validate_access_token(
         if grant.grant_type != grant_types_store::REFERENCE_TOKEN {
             return Err(ProtocolError::invalid_token("invalid reference token"));
         }
-        let now = Utc::now();
+        let now = now_unix();
         if grant.expiration.is_some_and(|exp| exp <= now) {
             return Err(ProtocolError::invalid_token("token expired"));
         }
@@ -544,7 +585,10 @@ pub async fn validate_access_token(
         if let Some(sid) = &data.session_id {
             claims.insert("sid".into(), Value::String(sid.clone()));
         }
-        let iat = data.creation_time.timestamp();
+        if let Some(jkt) = &data.dpop_jkt {
+            claims.insert("cnf".into(), json!({ "jkt": jkt }));
+        }
+        let iat = data.creation_time;
         let exp = iat + data.lifetime;
         claims.insert("iat".into(), Value::Number(iat.into()));
         claims.insert("exp".into(), Value::Number(exp.into()));
@@ -563,11 +607,58 @@ pub async fn validate_access_token(
             session_id: data.session_id,
             scopes: data.scopes,
             audiences: data.audiences,
+            cnf_jkt: data.dpop_jkt,
             claims,
             expires_at: Some(exp),
             issued_at: Some(iat),
         })
     }
+}
+
+/// Validates an incoming Bearer or DPoP-bound access token on a protected endpoint.
+#[allow(clippy::too_many_arguments)]
+pub async fn validate_presented_access_token(
+    scheme: TokenScheme,
+    token: &str,
+    headers: &HeaderMap,
+    method: &str,
+    htu: &str,
+    expected_issuer: &str,
+    keys: &dyn crate::stores::SigningKeyStore,
+    grants: &dyn PersistedGrantStore,
+    clients: &dyn crate::stores::ClientStore,
+    replay_cache: &DpopReplayCache,
+    clock_skew_seconds: i64,
+) -> Result<TokenValidationResult, ProtocolError> {
+    let validation = validate_access_token(token, expected_issuer, keys, grants, clients).await?;
+    if let Some(expected_jkt) = &validation.cnf_jkt {
+        if scheme != TokenScheme::DPoP {
+            return Err(ProtocolError::invalid_dpop_token(
+                "DPoP-bound token requires Authorization: DPoP scheme",
+            ));
+        }
+        let proof = validate_dpop_proof(
+            headers,
+            method,
+            htu,
+            Some(token),
+            false,
+            true,
+            replay_cache,
+            clock_skew_seconds,
+        )?
+        .ok_or_else(|| ProtocolError::invalid_dpop_token("missing DPoP proof header"))?;
+        if proof.jkt != *expected_jkt {
+            return Err(ProtocolError::invalid_dpop_token(
+                "DPoP proof key thumbprint does not match token cnf.jkt",
+            ));
+        }
+    } else if scheme == TokenScheme::DPoP {
+        return Err(ProtocolError::invalid_dpop_token(
+            "token is not sender-constrained with cnf.jkt",
+        ));
+    }
+    Ok(validation)
 }
 
 pub async fn validate_jwt(
@@ -611,7 +702,7 @@ pub async fn validate_jwt(
         return Err(ProtocolError::invalid_token("invalid issuer"));
     }
 
-    let now = Utc::now().timestamp();
+    let now = now_unix();
     let exp = obj.get("exp").and_then(Value::as_i64);
     let nbf = obj.get("nbf").and_then(Value::as_i64);
     let iat = obj.get("iat").and_then(Value::as_i64);
@@ -662,6 +753,13 @@ pub async fn validate_jwt(
         _ => Vec::new(),
     };
 
+    let cnf_jkt = obj
+        .get("cnf")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("jkt"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
     let subject_id = obj.get("sub").and_then(Value::as_str).map(str::to_owned);
     let session_id = obj.get("sid").and_then(Value::as_str).map(str::to_owned);
     let claims = obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -674,6 +772,7 @@ pub async fn validate_jwt(
         session_id,
         scopes,
         audiences,
+        cnf_jkt,
         claims,
         expires_at: exp,
         issued_at: iat,
@@ -692,6 +791,6 @@ pub fn effective_subject_id(subject: &Subject, client: &Client) -> String {
 fn is_protocol_reserved_claim(claim: &str) -> bool {
     matches!(
         claim,
-        "iss" | "sub" | "aud" | "exp" | "nbf" | "iat" | "jti" | "auth_time" | "nonce" | "at_hash" | "c_hash" | "s_hash" | "sid" | "idp" | "amr" | "client_id" | "scope"
+        "iss" | "sub" | "aud" | "exp" | "nbf" | "iat" | "jti" | "auth_time" | "nonce" | "at_hash" | "c_hash" | "s_hash" | "sid" | "idp" | "amr" | "client_id" | "scope" | "cnf"
     )
 }

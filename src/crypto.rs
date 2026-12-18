@@ -1,5 +1,10 @@
-use crate::error::Error;
-use base64::{Engine as _, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
+use crate::{
+    error::Error,
+    util::{
+        PemKind, b64_encode, b64url_decode, b64url_encode, decode_pem_block, now_unix,
+        parse_rsa_public_key_der,
+    },
+};
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
@@ -11,13 +16,8 @@ use ring::{
         RsaPublicKeyComponents, UnparsedPublicKey,
     },
 };
-use rsa::{
-    RsaPrivateKey,
-    pkcs1::DecodeRsaPrivateKey,
-    pkcs8::{DecodePrivateKey, EncodePrivateKey},
-    traits::PublicKeyParts,
-};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{fmt, str::FromStr, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -123,6 +123,8 @@ pub struct JwtHeader {
     pub kid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typ: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwk: Option<serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -149,18 +151,12 @@ impl fmt::Debug for SigningKey {
 }
 
 impl SigningKey {
-    pub fn generate_rsa(bits: usize) -> Result<Self, Error> {
-        if bits < 2048 {
-            return Err(Error::Crypto("RSA key size must be at least 2048 bits".into()));
-        }
-        let mut rng = rand::rngs::OsRng;
-        let private_key = RsaPrivateKey::new(&mut rng, bits)
-            .map_err(|e| Error::Crypto(format!("RSA key generation failed: {e}")))?;
-        let der = private_key
-            .to_pkcs8_der()
-            .map_err(|e| Error::Crypto(format!("PKCS#8 encoding failed: {e}")))?;
-        let kid = random_hex(16);
-        Self::from_rsa_private_key(&private_key, der.as_bytes(), SigningAlgorithm::RS256, kid)
+    pub fn generate_es256() -> Result<Self, Error> {
+        Self::generate_ec(SigningAlgorithm::ES256)
+    }
+
+    pub fn generate_es384() -> Result<Self, Error> {
+        Self::generate_ec(SigningAlgorithm::ES384)
     }
 
     pub fn from_rsa_pkcs8_der(
@@ -171,9 +167,22 @@ impl SigningKey {
         if !alg.is_rsa() {
             return Err(Error::Crypto(format!("algorithm {alg} is not an RSA algorithm")));
         }
-        let private_key = RsaPrivateKey::from_pkcs8_der(der)
+        let pair = RsaKeyPair::from_pkcs8(der)
             .map_err(|e| Error::Crypto(format!("invalid PKCS#8 RSA key: {e}")))?;
-        Self::from_rsa_private_key(&private_key, der, alg, kid.into())
+        Self::from_rsa_pair(pair, alg, kid.into())
+    }
+
+    pub fn from_rsa_pkcs1_der(
+        der: &[u8],
+        alg: SigningAlgorithm,
+        kid: impl Into<String>,
+    ) -> Result<Self, Error> {
+        if !alg.is_rsa() {
+            return Err(Error::Crypto(format!("algorithm {alg} is not an RSA algorithm")));
+        }
+        let pair = RsaKeyPair::from_der(der)
+            .map_err(|e| Error::Crypto(format!("invalid PKCS#1 RSA key: {e}")))?;
+        Self::from_rsa_pair(pair, alg, kid.into())
     }
 
     pub fn from_rsa_pem(
@@ -184,53 +193,36 @@ impl SigningKey {
         if !alg.is_rsa() {
             return Err(Error::Crypto(format!("algorithm {alg} is not an RSA algorithm")));
         }
-        let private_key = RsaPrivateKey::from_pkcs8_pem(pem)
-            .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
-            .map_err(|e| Error::Crypto(format!("invalid RSA PEM key: {e}")))?;
-        let der = private_key
-            .to_pkcs8_der()
-            .map_err(|e| Error::Crypto(format!("PKCS#8 encoding failed: {e}")))?;
-        Self::from_rsa_private_key(&private_key, der.as_bytes(), alg, kid.into())
+        let (kind, der) = decode_pem_block(pem)?;
+        match kind {
+            PemKind::Pkcs8PrivateKey => Self::from_rsa_pkcs8_der(&der, alg, kid),
+            PemKind::Pkcs1RsaPrivateKey => Self::from_rsa_pkcs1_der(&der, alg, kid),
+        }
     }
 
-    fn from_rsa_private_key(
-        private_key: &RsaPrivateKey,
-        pkcs8_der: &[u8],
+    fn from_rsa_pair(
+        pair: RsaKeyPair,
         alg: SigningAlgorithm,
         kid: String,
     ) -> Result<Self, Error> {
-        let pair = RsaKeyPair::from_pkcs8(pkcs8_der)
-            .map_err(|e| Error::Crypto(format!("ring failed to parse RSA PKCS#8 key: {e}")))?;
-        let pub_key = private_key.to_public_key();
-        let n = URL_SAFE_NO_PAD.encode(pub_key.n().to_bytes_be());
-        let e = URL_SAFE_NO_PAD.encode(pub_key.e().to_bytes_be());
-
+        let (n_bytes, e_bytes) = parse_rsa_public_key_der(pair.public().as_ref())?;
         let jwk = Jwk {
             kty: "RSA".into(),
             key_use: Some("sig".into()),
             kid: Some(kid.clone()),
             alg: Some(alg.as_str().into()),
-            n: Some(n),
-            e: Some(e),
+            n: Some(b64url_encode(&n_bytes)),
+            e: Some(b64url_encode(&e_bytes)),
             crv: None,
             x: None,
             y: None,
         };
-
         Ok(Self {
             kid,
             alg,
             jwk,
             inner: SigningKeyInner::Rsa(Arc::new(pair)),
         })
-    }
-
-    pub fn generate_es256() -> Result<Self, Error> {
-        Self::generate_ec(SigningAlgorithm::ES256)
-    }
-
-    pub fn generate_es384() -> Result<Self, Error> {
-        Self::generate_ec(SigningAlgorithm::ES384)
     }
 
     fn generate_ec(alg: SigningAlgorithm) -> Result<Self, Error> {
@@ -249,8 +241,8 @@ impl SigningKey {
         if pub_bytes.len() != 1 + 2 * coord_len || pub_bytes[0] != 0x04 {
             return Err(Error::Crypto("unexpected EC public key encoding".into()));
         }
-        let x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..1 + coord_len]);
-        let y = URL_SAFE_NO_PAD.encode(&pub_bytes[1 + coord_len..]);
+        let x = b64url_encode(&pub_bytes[1..1 + coord_len]);
+        let y = b64url_encode(&pub_bytes[1 + coord_len..]);
         let kid = random_hex(16);
 
         let jwk = Jwk {
@@ -292,25 +284,9 @@ impl SigningKey {
         &self.jwk
     }
 
-    pub fn sign_jwt(&self, typ: &str, claims: &serde_json::Value) -> Result<String, Error> {
-        let header = JwtHeader {
-            alg: self.alg.as_str().into(),
-            kid: Some(self.kid.clone()),
-            typ: Some(typ.into()),
-        };
-        let header_json = serde_json::to_vec(&header)
-            .map_err(|e| Error::Crypto(format!("JWT header serialization failed: {e}")))?;
-        let claims_json = serde_json::to_vec(claims)
-            .map_err(|e| Error::Crypto(format!("JWT claims serialization failed: {e}")))?;
-
-        let signing_input = format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(header_json),
-            URL_SAFE_NO_PAD.encode(claims_json)
-        );
-
+    pub fn sign_raw(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
         let rng = SystemRandom::new();
-        let sig_bytes = match &self.inner {
+        match &self.inner {
             SigningKeyInner::Rsa(pair) => {
                 let padding: &'static dyn ring::signature::RsaEncoding = match self.alg {
                     SigningAlgorithm::RS256 => &RSA_PKCS1_SHA256,
@@ -322,19 +298,94 @@ impl SigningKey {
                     _ => unreachable!(),
                 };
                 let mut sig = vec![0u8; pair.public().modulus_len()];
-                pair.sign(padding, &rng, signing_input.as_bytes(), &mut sig)
+                pair.sign(padding, &rng, message, &mut sig)
                     .map_err(|_| Error::Crypto("RSA signing failed".into()))?;
-                sig
+                Ok(sig)
             }
             SigningKeyInner::Ec(pair) => {
                 let sig = pair
-                    .sign(&rng, signing_input.as_bytes())
+                    .sign(&rng, message)
                     .map_err(|_| Error::Crypto("ECDSA signing failed".into()))?;
-                sig.as_ref().to_vec()
+                Ok(sig.as_ref().to_vec())
             }
+        }
+    }
+
+    pub fn sign_jwt(&self, typ: &str, claims: &serde_json::Value) -> Result<String, Error> {
+        let header = JwtHeader {
+            alg: self.alg.as_str().into(),
+            kid: Some(self.kid.clone()),
+            typ: Some(typ.into()),
+            jwk: None,
+        };
+        self.sign_jwt_with_header(&header, claims)
+    }
+
+    pub fn sign_jwt_with_header(
+        &self,
+        header: &JwtHeader,
+        claims: &serde_json::Value,
+    ) -> Result<String, Error> {
+        let header_json = serde_json::to_vec(header)
+            .map_err(|e| Error::Crypto(format!("JWT header serialization failed: {e}")))?;
+        let claims_json = serde_json::to_vec(claims)
+            .map_err(|e| Error::Crypto(format!("JWT claims serialization failed: {e}")))?;
+
+        let signing_input = format!(
+            "{}.{}",
+            b64url_encode(&header_json),
+            b64url_encode(&claims_json)
+        );
+        let sig_bytes = self.sign_raw(signing_input.as_bytes())?;
+        Ok(format!("{signing_input}.{}", b64url_encode(&sig_bytes)))
+    }
+
+    /// Creates a signed RFC 9449 DPoP proof JWT (`typ: "dpop+jwt"` with embedded public `jwk`).
+    pub fn sign_dpop_proof(
+        &self,
+        htm: &str,
+        htu: &str,
+        nonce: Option<&str>,
+        access_token_for_ath: Option<&str>,
+    ) -> Result<String, Error> {
+        let mut pub_jwk = serde_json::Map::new();
+        pub_jwk.insert("kty".into(), json!(self.jwk.kty));
+        if let Some(crv) = &self.jwk.crv {
+            pub_jwk.insert("crv".into(), json!(crv));
+        }
+        if let Some(x) = &self.jwk.x {
+            pub_jwk.insert("x".into(), json!(x));
+        }
+        if let Some(y) = &self.jwk.y {
+            pub_jwk.insert("y".into(), json!(y));
+        }
+        if let Some(n) = &self.jwk.n {
+            pub_jwk.insert("n".into(), json!(n));
+        }
+        if let Some(e) = &self.jwk.e {
+            pub_jwk.insert("e".into(), json!(e));
+        }
+
+        let header = JwtHeader {
+            alg: self.alg.as_str().into(),
+            kid: None,
+            typ: Some("dpop+jwt".into()),
+            jwk: Some(serde_json::Value::Object(pub_jwk)),
         };
 
-        Ok(format!("{}.{}", signing_input, URL_SAFE_NO_PAD.encode(sig_bytes)))
+        let mut claims = serde_json::Map::new();
+        claims.insert("jti".into(), json!(random_hex(16)));
+        claims.insert("htm".into(), json!(htm));
+        claims.insert("htu".into(), json!(htu));
+        claims.insert("iat".into(), json!(now_unix()));
+        if let Some(n) = nonce {
+            claims.insert("nonce".into(), json!(n));
+        }
+        if let Some(at) = access_token_for_ath {
+            claims.insert("ath".into(), json!(sha256_base64url(at)));
+        }
+
+        self.sign_jwt_with_header(&header, &serde_json::Value::Object(claims))
     }
 }
 
@@ -343,14 +394,119 @@ pub fn decode_jwt_header_unverified(token: &str) -> Result<JwtHeader, Error> {
         .split('.')
         .next()
         .ok_or_else(|| Error::Crypto("malformed JWT".into()))?;
-    let bytes = URL_SAFE_NO_PAD
-        .decode(header_b64)
-        .map_err(|e| Error::Crypto(format!("invalid JWT header base64: {e}")))?;
+    let bytes = b64url_decode(header_b64)?;
     serde_json::from_slice(&bytes)
         .map_err(|e| Error::Crypto(format!("invalid JWT header JSON: {e}")))
 }
 
 impl Jwk {
+    /// Parses a public JWK JSON value, rejecting any private key parameters (RFC 7517 / RFC 9449 §4.2).
+    pub fn from_public_json(val: &serde_json::Value) -> Result<Self, Error> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Crypto("JWK must be a JSON object".into()))?;
+        for forbidden in ["d", "p", "q", "dp", "dq", "qi", "oth"] {
+            if obj.contains_key(forbidden) {
+                return Err(Error::Crypto(format!(
+                    "embedded JWK must not contain private member '{forbidden}'"
+                )));
+            }
+        }
+        serde_json::from_value(val.clone())
+            .map_err(|e| Error::Crypto(format!("invalid JWK structure: {e}")))
+    }
+
+    /// Computes RFC 7638 JWK SHA-256 Thumbprint (`jkt`).
+    pub fn thumbprint(&self) -> Result<String, Error> {
+        let canonical = match self.kty.as_str() {
+            "EC" => {
+                let crv = self.crv.as_deref().ok_or_else(|| Error::Crypto("EC JWK missing crv".into()))?;
+                let x = self.x.as_deref().ok_or_else(|| Error::Crypto("EC JWK missing x".into()))?;
+                let y = self.y.as_deref().ok_or_else(|| Error::Crypto("EC JWK missing y".into()))?;
+                // RFC 7638 lexicographical order: crv, kty, x, y
+                format!(r#"{{"crv":"{crv}","kty":"EC","x":"{x}","y":"{y}"}}"#)
+            }
+            "RSA" => {
+                let e = self.e.as_deref().ok_or_else(|| Error::Crypto("RSA JWK missing e".into()))?;
+                let n = self.n.as_deref().ok_or_else(|| Error::Crypto("RSA JWK missing n".into()))?;
+                // RFC 7638 lexicographical order: e, kty, n
+                format!(r#"{{"e":"{e}","kty":"RSA","n":"{n}"}}"#)
+            }
+            other => return Err(Error::Crypto(format!("unsupported JWK kty for thumbprint: {other}"))),
+        };
+        Ok(sha256_base64url(&canonical))
+    }
+
+    pub fn verify_raw(
+        &self,
+        alg: SigningAlgorithm,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Error> {
+        match self.kty.as_str() {
+            "RSA" => {
+                let n = b64url_decode(
+                    self.n
+                        .as_deref()
+                        .ok_or_else(|| Error::Crypto("JWK missing n".into()))?,
+                )?;
+                let e = b64url_decode(
+                    self.e
+                        .as_deref()
+                        .ok_or_else(|| Error::Crypto("JWK missing e".into()))?,
+                )?;
+                let ring_alg: &'static RsaParameters = match alg {
+                    SigningAlgorithm::RS256 => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                    SigningAlgorithm::RS384 => &ring::signature::RSA_PKCS1_2048_8192_SHA384,
+                    SigningAlgorithm::RS512 => &ring::signature::RSA_PKCS1_2048_8192_SHA512,
+                    SigningAlgorithm::PS256 => &ring::signature::RSA_PSS_2048_8192_SHA256,
+                    SigningAlgorithm::PS384 => &ring::signature::RSA_PSS_2048_8192_SHA384,
+                    SigningAlgorithm::PS512 => &ring::signature::RSA_PSS_2048_8192_SHA512,
+                    _ => return Err(Error::Crypto(format!("RSA key cannot verify {alg}"))),
+                };
+                RsaPublicKeyComponents { n, e }
+                    .verify(ring_alg, message, signature)
+                    .map_err(|_| Error::Crypto("RSA signature verification failed".into()))
+            }
+            "EC" => {
+                let crv = self
+                    .crv
+                    .as_deref()
+                    .ok_or_else(|| Error::Crypto("JWK missing crv".into()))?;
+                let (ring_alg, coord_len) = match (alg, crv) {
+                    (SigningAlgorithm::ES256, "P-256") => (&ECDSA_P256_SHA256_FIXED, 32),
+                    (SigningAlgorithm::ES384, "P-384") => (&ECDSA_P384_SHA384_FIXED, 48),
+                    _ => {
+                        return Err(Error::Crypto(format!(
+                            "EC curve '{crv}' cannot verify {alg}"
+                        )))
+                    }
+                };
+                let x = b64url_decode(
+                    self.x
+                        .as_deref()
+                        .ok_or_else(|| Error::Crypto("JWK missing x".into()))?,
+                )?;
+                let y = b64url_decode(
+                    self.y
+                        .as_deref()
+                        .ok_or_else(|| Error::Crypto("JWK missing y".into()))?,
+                )?;
+                if x.len() != coord_len || y.len() != coord_len {
+                    return Err(Error::Crypto("invalid EC coordinate length in JWK".into()));
+                }
+                let mut uncompressed = Vec::with_capacity(1 + 2 * coord_len);
+                uncompressed.push(0x04);
+                uncompressed.extend_from_slice(&x);
+                uncompressed.extend_from_slice(&y);
+                UnparsedPublicKey::new(ring_alg, &uncompressed)
+                    .verify(message, signature)
+                    .map_err(|_| Error::Crypto("ECDSA signature verification failed".into()))
+            }
+            other => Err(Error::Crypto(format!("unsupported JWK key type: {other}"))),
+        }
+    }
+
     pub fn verify_jwt(&self, token: &str) -> Result<(JwtHeader, serde_json::Value), Error> {
         let mut parts = token.split('.');
         let header_b64 = parts.next().ok_or_else(|| Error::Crypto("malformed JWT".into()))?;
@@ -360,9 +516,7 @@ impl Jwk {
             return Err(Error::Crypto("malformed JWT: too many segments".into()));
         }
 
-        let header_bytes = URL_SAFE_NO_PAD
-            .decode(header_b64)
-            .map_err(|e| Error::Crypto(format!("invalid JWT header base64: {e}")))?;
+        let header_bytes = b64url_decode(header_b64)?;
         let header: JwtHeader = serde_json::from_slice(&header_bytes)
             .map_err(|e| Error::Crypto(format!("invalid JWT header JSON: {e}")))?;
 
@@ -380,66 +534,11 @@ impl Jwk {
             )));
         }
 
-        let sig = URL_SAFE_NO_PAD
-            .decode(sig_b64)
-            .map_err(|e| Error::Crypto(format!("invalid JWT signature base64: {e}")))?;
+        let sig = b64url_decode(sig_b64)?;
         let signing_input = format!("{header_b64}.{payload_b64}");
+        self.verify_raw(token_alg, signing_input.as_bytes(), &sig)?;
 
-        match self.kty.as_str() {
-            "RSA" => {
-                let n = URL_SAFE_NO_PAD
-                    .decode(self.n.as_deref().ok_or_else(|| Error::Crypto("JWK missing n".into()))?)
-                    .map_err(|e| Error::Crypto(format!("invalid JWK n: {e}")))?;
-                let e = URL_SAFE_NO_PAD
-                    .decode(self.e.as_deref().ok_or_else(|| Error::Crypto("JWK missing e".into()))?)
-                    .map_err(|e| Error::Crypto(format!("invalid JWK e: {e}")))?;
-                let ring_alg: &'static RsaParameters = match token_alg {
-                    SigningAlgorithm::RS256 => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-                    SigningAlgorithm::RS384 => &ring::signature::RSA_PKCS1_2048_8192_SHA384,
-                    SigningAlgorithm::RS512 => &ring::signature::RSA_PKCS1_2048_8192_SHA512,
-                    SigningAlgorithm::PS256 => &ring::signature::RSA_PSS_2048_8192_SHA256,
-                    SigningAlgorithm::PS384 => &ring::signature::RSA_PSS_2048_8192_SHA384,
-                    SigningAlgorithm::PS512 => &ring::signature::RSA_PSS_2048_8192_SHA512,
-                    _ => return Err(Error::Crypto(format!("RSA key cannot verify {token_alg}"))),
-                };
-                RsaPublicKeyComponents { n, e }
-                    .verify(ring_alg, signing_input.as_bytes(), &sig)
-                    .map_err(|_| Error::Crypto("JWT RSA signature verification failed".into()))?;
-            }
-            "EC" => {
-                let crv = self.crv.as_deref().ok_or_else(|| Error::Crypto("JWK missing crv".into()))?;
-                let (ring_alg, coord_len) = match (token_alg, crv) {
-                    (SigningAlgorithm::ES256, "P-256") => (&ECDSA_P256_SHA256_FIXED, 32),
-                    (SigningAlgorithm::ES384, "P-384") => (&ECDSA_P384_SHA384_FIXED, 48),
-                    _ => {
-                        return Err(Error::Crypto(format!(
-                            "EC curve '{crv}' cannot verify {token_alg}"
-                        )))
-                    }
-                };
-                let x = URL_SAFE_NO_PAD
-                    .decode(self.x.as_deref().ok_or_else(|| Error::Crypto("JWK missing x".into()))?)
-                    .map_err(|e| Error::Crypto(format!("invalid JWK x: {e}")))?;
-                let y = URL_SAFE_NO_PAD
-                    .decode(self.y.as_deref().ok_or_else(|| Error::Crypto("JWK missing y".into()))?)
-                    .map_err(|e| Error::Crypto(format!("invalid JWK y: {e}")))?;
-                if x.len() != coord_len || y.len() != coord_len {
-                    return Err(Error::Crypto("invalid EC coordinate length in JWK".into()));
-                }
-                let mut uncompressed = Vec::with_capacity(1 + 2 * coord_len);
-                uncompressed.push(0x04);
-                uncompressed.extend_from_slice(&x);
-                uncompressed.extend_from_slice(&y);
-                UnparsedPublicKey::new(ring_alg, &uncompressed)
-                    .verify(signing_input.as_bytes(), &sig)
-                    .map_err(|_| Error::Crypto("JWT ECDSA signature verification failed".into()))?;
-            }
-            other => return Err(Error::Crypto(format!("unsupported JWK key type: {other}"))),
-        }
-
-        let payload_bytes = URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .map_err(|e| Error::Crypto(format!("invalid JWT payload base64: {e}")))?;
+        let payload_bytes = b64url_decode(payload_b64)?;
         let claims: serde_json::Value = serde_json::from_slice(&payload_bytes)
             .map_err(|e| Error::Crypto(format!("invalid JWT payload JSON: {e}")))?;
 
@@ -456,7 +555,7 @@ pub fn random_bytes(len: usize) -> Vec<u8> {
 }
 
 pub fn random_handle(bytes: usize) -> String {
-    URL_SAFE_NO_PAD.encode(random_bytes(bytes))
+    b64url_encode(&random_bytes(bytes))
 }
 
 pub fn random_hex(bytes: usize) -> String {
@@ -471,7 +570,6 @@ pub fn random_hex(bytes: usize) -> String {
 }
 
 pub fn random_user_code() -> String {
-    // Unambiguous RFC 8628 base-20 character set (no 0/O, 1/I/L)
     const ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
     let raw = random_bytes(8);
     let mut code = String::with_capacity(9);
@@ -486,17 +584,22 @@ pub fn random_user_code() -> String {
 
 pub fn sha256_base64(input: &str) -> String {
     let d = digest::digest(&digest::SHA256, input.as_bytes());
-    STANDARD.encode(d.as_ref())
+    b64_encode(d.as_ref())
 }
 
 pub fn sha512_base64(input: &str) -> String {
     let d = digest::digest(&digest::SHA512, input.as_bytes());
-    STANDARD.encode(d.as_ref())
+    b64_encode(d.as_ref())
 }
 
 pub fn sha256_base64url(input: &str) -> String {
     let d = digest::digest(&digest::SHA256, input.as_bytes());
-    URL_SAFE_NO_PAD.encode(d.as_ref())
+    b64url_encode(d.as_ref())
+}
+
+pub fn sha256_bytes_b64(input: &[u8]) -> String {
+    let d = digest::digest(&digest::SHA256, input);
+    b64_encode(d.as_ref())
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -510,7 +613,6 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Computes `at_hash` / `c_hash` / `s_hash` per OIDC Core 1.0 §3.3.2.11.
 pub fn create_hash_claim(value: &str, alg: SigningAlgorithm) -> String {
     let d = match alg.hash_bits() {
         256 => digest::digest(&digest::SHA256, value.as_bytes()),
@@ -519,10 +621,9 @@ pub fn create_hash_claim(value: &str, alg: SigningAlgorithm) -> String {
         _ => unreachable!(),
     };
     let half = d.as_ref().len() / 2;
-    URL_SAFE_NO_PAD.encode(&d.as_ref()[..half])
+    b64url_encode(&d.as_ref()[..half])
 }
 
-/// Computes OIDC Session Management 1.0 `session_state`.
 pub fn compute_session_state(client_id: &str, origin: &str, session_id: &str, salt: &str) -> String {
     let input = format!("{client_id} {origin} {session_id} {salt}");
     let d = digest::digest(&digest::SHA256, input.as_bytes());
@@ -537,7 +638,6 @@ pub fn compute_session_state(client_id: &str, origin: &str, session_id: &str, sa
     hex
 }
 
-/// Verifies PKCE code_verifier against code_challenge per RFC 7636.
 pub fn verify_pkce(verifier: &str, challenge: &str, method: &str) -> bool {
     if !(43..=128).contains(&verifier.len()) {
         return false;

@@ -41,6 +41,9 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
                 get(authorize::authorize_callback),
             );
     }
+    if eps.enable_par {
+        router = router.route("/connect/par", post(authorize::pushed_authorization));
+    }
     if eps.enable_token {
         router = router.route("/connect/token", post(token::token));
     }
@@ -62,6 +65,9 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             post(aux::device_authorization),
         );
     }
+    if eps.enable_ciba {
+        router = router.route("/connect/ciba", post(aux::ciba_backchannel_auth));
+    }
     if eps.enable_end_session {
         router = router
             .route(
@@ -75,6 +81,35 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
     }
     if eps.enable_check_session {
         router = router.route("/connect/checksession", get(aux::check_session));
+    }
+
+    if state.user_store.is_some() && state.options.endpoints.enable_scim {
+        router = router
+            .route(
+                "/scim/v2/ServiceProviderConfig",
+                get(crate::scim::service_provider_config),
+            )
+            .route("/scim/v2/Schemas", get(crate::scim::schemas))
+            .route(
+                "/scim/v2/Users",
+                get(crate::scim::list_users).post(crate::scim::create_user),
+            )
+            .route(
+                "/scim/v2/Users/{id}",
+                get(crate::scim::get_user)
+                    .put(crate::scim::replace_user)
+                    .patch(crate::scim::patch_user)
+                    .delete(crate::scim::delete_user),
+            );
+    }
+
+    if !state.saml_service_providers.is_empty() && state.options.endpoints.enable_saml {
+        router = router
+            .route("/saml/metadata", get(crate::saml::metadata))
+            .route(
+                "/saml/sso",
+                get(crate::saml::sso_get).post(crate::saml::sso_post),
+            );
     }
 
     router
@@ -141,7 +176,11 @@ fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: &str) {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type"),
+        HeaderValue::from_static("Authorization, Content-Type, DPoP"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("DPoP-Nonce"),
     );
     headers.insert(header::VARY, HeaderValue::from_static("Origin"));
 }

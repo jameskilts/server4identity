@@ -1,15 +1,19 @@
 use crate::{
-    crypto::SigningKey,
+    crypto::{SigningAlgorithm, SigningKey},
     endpoints::build_router,
     error::{Error, ProtocolError},
-    interaction::InteractionService,
-    models::{ApiResource, ApiScope, Client, IdentityResource, TestUser},
+    interaction::{
+        DEFAULT_SESSION_COOKIE_NAME, DEFAULT_SESSION_STATE_COOKIE_NAME, InteractionService,
+        SessionManagementService,
+    },
+    models::{ApiResource, ApiScope, Client, IdentityResource, SamlServiceProvider, TestUser},
     stores::{
-        ClientStore, CorsPolicyService, DefaultProfileService, ExtensionGrantValidator,
-        InMemoryClientStore, InMemoryCorsPolicyService, InMemoryPersistedGrantStore,
-        InMemoryResourceStore, InMemorySigningKeyStore, NotSupportedPasswordValidator,
+        AutomaticKeyManager, ClientStore, CorsPolicyService, DefaultProfileService,
+        DpopReplayCache, ExtensionGrantValidator, InMemoryClientStore, InMemoryCorsPolicyService,
+        InMemoryPersistedGrantStore, InMemoryResourceStore, InMemorySessionStore,
+        InMemorySigningKeyStore, InMemoryUserStore, NotSupportedPasswordValidator,
         PersistedGrantStore, ProfileService, ResourceOwnerPasswordValidator, ResourceStore,
-        SessionStore, SigningKeyStore, TestUserStore,
+        ServerSideSessionStore, SigningKeyStore, UserStore,
     },
     tokens::{TokenValidationResult, create_logout_token, validate_access_token},
 };
@@ -23,13 +27,17 @@ use std::{collections::HashMap, sync::Arc};
 pub struct EndpointOptions {
     pub enable_discovery: bool,
     pub enable_authorize: bool,
+    pub enable_par: bool,
     pub enable_token: bool,
     pub enable_userinfo: bool,
     pub enable_introspection: bool,
     pub enable_revocation: bool,
     pub enable_device_authorization: bool,
+    pub enable_ciba: bool,
     pub enable_end_session: bool,
     pub enable_check_session: bool,
+    pub enable_scim: bool,
+    pub enable_saml: bool,
 }
 
 impl Default for EndpointOptions {
@@ -37,13 +45,17 @@ impl Default for EndpointOptions {
         Self {
             enable_discovery: true,
             enable_authorize: true,
+            enable_par: true,
             enable_token: true,
             enable_userinfo: true,
             enable_introspection: true,
             enable_revocation: true,
             enable_device_authorization: true,
+            enable_ciba: true,
             enable_end_session: true,
             enable_check_session: true,
+            enable_scim: true,
+            enable_saml: true,
         }
     }
 }
@@ -97,10 +109,18 @@ pub struct ServerOptions {
     pub issuer_uri: Option<String>,
     pub public_origin: Option<String>,
     pub emit_static_audience_claim: bool,
+    pub emit_issuer_identification_response_parameter: bool,
+    pub require_pushed_authorization_requests: bool,
+    pub strict_jar_validation: bool,
     pub access_token_jwt_type: String,
     pub session_lifetime_seconds: i64,
+    pub session_cookie_name: String,
+    pub session_state_cookie_name: String,
     pub require_https_cookies: bool,
     pub auto_sign_out_on_end_session: bool,
+    pub par_request_lifetime_seconds: i64,
+    pub dpop_clock_skew_seconds: i64,
+    pub ciba_interval_seconds: i64,
     pub endpoints: EndpointOptions,
     pub user_interaction: UserInteractionOptions,
     pub device_flow: DeviceFlowOptions,
@@ -112,10 +132,18 @@ impl Default for ServerOptions {
             issuer_uri: None,
             public_origin: None,
             emit_static_audience_claim: false,
+            emit_issuer_identification_response_parameter: true,
+            require_pushed_authorization_requests: false,
+            strict_jar_validation: false,
             access_token_jwt_type: "at+jwt".into(),
             session_lifetime_seconds: 36_000,
+            session_cookie_name: DEFAULT_SESSION_COOKIE_NAME.into(),
+            session_state_cookie_name: DEFAULT_SESSION_STATE_COOKIE_NAME.into(),
             require_https_cookies: false,
             auto_sign_out_on_end_session: false,
+            par_request_lifetime_seconds: 300,
+            dpop_clock_skew_seconds: 300,
+            ciba_interval_seconds: 5,
             endpoints: EndpointOptions::default(),
             user_interaction: UserInteractionOptions::default(),
             device_flow: DeviceFlowOptions::default(),
@@ -134,7 +162,11 @@ pub(crate) struct ServerState {
     pub has_password_validator: bool,
     pub extension_grants: HashMap<String, Arc<dyn ExtensionGrantValidator>>,
     pub cors: Arc<dyn CorsPolicyService>,
-    pub sessions: Arc<SessionStore>,
+    pub sessions: Arc<dyn ServerSideSessionStore>,
+    pub dpop_cache: Arc<DpopReplayCache>,
+    pub user_store: Option<Arc<dyn UserStore>>,
+    pub scim_required_scope: Option<String>,
+    pub saml_service_providers: Vec<SamlServiceProvider>,
 }
 
 impl ServerState {
@@ -187,6 +219,12 @@ impl IdentityServer {
         }
     }
 
+    pub fn sessions(&self) -> SessionManagementService {
+        SessionManagementService {
+            state: Arc::clone(&self.state),
+        }
+    }
+
     pub async fn validate_access_token(
         &self,
         token: &str,
@@ -226,6 +264,39 @@ impl IdentityServer {
     }
 }
 
+/// Multi-Tenancy / Spaces container (Duende IdentityServer 8): hosts multiple isolated
+/// `IdentityServer` instances under path prefixes (`/{space}/...`), each with its own issuer,
+/// keys, stores, and session cookies.
+#[derive(Default)]
+pub struct IdentityServerSpaces {
+    tenants: HashMap<String, IdentityServer>,
+}
+
+impl IdentityServerSpaces {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_space(mut self, name: impl Into<String>, server: IdentityServer) -> Self {
+        let key = name.into().trim_matches('/').to_owned();
+        self.tenants.insert(key, server);
+        self
+    }
+
+    pub fn get(&self, name: &str) -> Option<&IdentityServer> {
+        self.tenants.get(name.trim_matches('/'))
+    }
+
+    pub fn router(&self) -> Router {
+        let mut root = Router::new();
+        for (name, server) in &self.tenants {
+            let prefix = format!("/{name}");
+            root = root.nest(&prefix, server.router());
+        }
+        root
+    }
+}
+
 #[derive(Default)]
 pub struct IdentityServerBuilder {
     options: ServerOptions,
@@ -236,16 +307,22 @@ pub struct IdentityServerBuilder {
     test_users: Vec<TestUser>,
     signing_keys: Vec<SigningKey>,
     developer_signing_key: bool,
+    auto_key_rotation: Option<(SigningAlgorithm, i64, i64)>,
     client_store: Option<Arc<dyn ClientStore>>,
     resource_store: Option<Arc<dyn ResourceStore>>,
     grant_store: Option<Arc<dyn PersistedGrantStore>>,
     signing_key_store: Option<Arc<dyn SigningKeyStore>>,
     profile_service: Option<Arc<dyn ProfileService>>,
     password_validator: Option<Arc<dyn ResourceOwnerPasswordValidator>>,
+    user_store: Option<Arc<dyn UserStore>>,
+    scim_required_scope: Option<String>,
+    saml_service_providers: Vec<SamlServiceProvider>,
+    session_store: Option<Arc<dyn ServerSideSessionStore>>,
     extension_grants: HashMap<String, Arc<dyn ExtensionGrantValidator>>,
     cors_service: Option<Arc<dyn CorsPolicyService>>,
     extra_cors_origins: Vec<String>,
     allow_all_cors: bool,
+    enforce_fapi2: bool,
 }
 
 impl IdentityServerBuilder {
@@ -263,8 +340,23 @@ impl IdentityServerBuilder {
         self
     }
 
+    pub fn with_public_origin(mut self, origin: impl Into<String>) -> Self {
+        self.options.public_origin = Some(origin.into());
+        self
+    }
+
     pub fn with_developer_signing_key(mut self) -> Self {
         self.developer_signing_key = true;
+        self
+    }
+
+    pub fn with_automatic_key_management(
+        mut self,
+        alg: SigningAlgorithm,
+        rotation_interval_seconds: i64,
+        retention_seconds: i64,
+    ) -> Self {
+        self.auto_key_rotation = Some((alg, rotation_interval_seconds, retention_seconds));
         self
     }
 
@@ -301,6 +393,29 @@ impl IdentityServerBuilder {
 
     pub fn with_test_users(mut self, users: impl IntoIterator<Item = TestUser>) -> Self {
         self.test_users.extend(users);
+        self
+    }
+
+    pub fn with_user_store(mut self, store: Arc<dyn UserStore>) -> Self {
+        self.user_store = Some(store);
+        self
+    }
+
+    pub fn with_scim_scope(mut self, required_scope: impl Into<String>) -> Self {
+        self.scim_required_scope = Some(required_scope.into());
+        self
+    }
+
+    pub fn with_saml_service_providers(
+        mut self,
+        sps: impl IntoIterator<Item = SamlServiceProvider>,
+    ) -> Self {
+        self.saml_service_providers.extend(sps);
+        self
+    }
+
+    pub fn with_session_store(mut self, store: Arc<dyn ServerSideSessionStore>) -> Self {
+        self.session_store = Some(store);
         self
     }
 
@@ -362,7 +477,19 @@ impl IdentityServerBuilder {
         self
     }
 
+    /// Validates all configured clients against FAPI 2.0 Security Profile rules at build time.
+    pub fn validate_fapi2(mut self) -> Self {
+        self.enforce_fapi2 = true;
+        self
+    }
+
     pub fn build(self) -> Result<IdentityServer, Error> {
+        if self.enforce_fapi2 {
+            for c in &self.clients {
+                c.validate_fapi2()?;
+            }
+        }
+
         let clients: Arc<dyn ClientStore> = match self.client_store {
             Some(s) => s,
             None => Arc::new(InMemoryClientStore::new(self.clients.clone())?),
@@ -384,27 +511,30 @@ impl IdentityServerBuilder {
         let signing_keys: Arc<dyn SigningKeyStore> = match self.signing_key_store {
             Some(s) => s,
             None => {
-                let mut keys = self.signing_keys;
-                if keys.is_empty() && self.developer_signing_key {
-                    keys.push(SigningKey::generate_rsa(2048)?);
+                if let Some((alg, rot, ret)) = self.auto_key_rotation {
+                    Arc::new(AutomaticKeyManager::new(alg, rot, ret)?)
+                } else {
+                    let mut keys = self.signing_keys;
+                    if keys.is_empty() && self.developer_signing_key {
+                        keys.push(SigningKey::generate_es256()?);
+                    }
+                    if keys.is_empty() {
+                        return Err(Error::Config(
+                            "at least one signing key is required (call with_developer_signing_key, with_automatic_key_management, or with_signing_key)".into(),
+                        ));
+                    }
+                    Arc::new(InMemorySigningKeyStore::new(keys))
                 }
-                if keys.is_empty() {
-                    return Err(Error::Config(
-                        "at least one signing key is required (call with_developer_signing_key or with_signing_key)".into(),
-                    ));
-                }
-                Arc::new(InMemorySigningKeyStore::new(keys))
             }
         };
 
-        let has_test_users = !self.test_users.is_empty();
-        let test_user_store = if has_test_users {
-            Some(Arc::new(TestUserStore::new(self.test_users)))
-        } else {
-            None
+        let built_user_store: Option<Arc<dyn UserStore>> = match (self.user_store, !self.test_users.is_empty()) {
+            (Some(u), _) => Some(u),
+            (None, true) => Some(Arc::new(InMemoryUserStore::new(self.test_users))),
+            (None, false) => None,
         };
 
-        let profile: Arc<dyn ProfileService> = match (self.profile_service, &test_user_store) {
+        let profile: Arc<dyn ProfileService> = match (self.profile_service, &built_user_store) {
             (Some(p), _) => p,
             (None, Some(u)) => u.clone(),
             (None, None) => Arc::new(DefaultProfileService),
@@ -413,7 +543,7 @@ impl IdentityServerBuilder {
         let (password_validator, has_password_validator): (
             Arc<dyn ResourceOwnerPasswordValidator>,
             bool,
-        ) = match (self.password_validator, &test_user_store) {
+        ) = match (self.password_validator, &built_user_store) {
             (Some(v), _) => (v, true),
             (None, Some(u)) => (u.clone(), true),
             (None, None) => (Arc::new(NotSupportedPasswordValidator), false),
@@ -428,6 +558,10 @@ impl IdentityServerBuilder {
             )),
         };
 
+        let sessions = self
+            .session_store
+            .unwrap_or_else(|| Arc::new(InMemorySessionStore::new()));
+
         Ok(IdentityServer {
             state: Arc::new(ServerState {
                 options: self.options,
@@ -440,7 +574,11 @@ impl IdentityServerBuilder {
                 has_password_validator,
                 extension_grants: self.extension_grants,
                 cors,
-                sessions: Arc::new(SessionStore::new()),
+                sessions,
+                dpop_cache: Arc::new(DpopReplayCache::new()),
+                user_store: built_user_store,
+                scim_required_scope: self.scim_required_scope,
+                saml_service_providers: self.saml_service_providers,
             }),
         })
     }

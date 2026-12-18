@@ -2,21 +2,26 @@ use crate::{
     crypto::random_handle,
     error::Error,
     models::{
-        ApiScope, Client, DeviceCodeData, ErrorMessage, IdentityResource, LogoutMessage,
-        PendingAuthorizeRequest, PersistedGrant, Subject, UserConsentData, grant_types_store,
+        ApiScope, BackchannelAuthRequestData, Client, DeviceCodeData, ErrorMessage, GrantFilter,
+        IdentityResource, LogoutMessage, PendingAuthorizeRequest, PersistedGrant, SessionFilter,
+        Subject, UserConsentData, UserSession, grant_types_store,
     },
     server::ServerState,
+    util::{format_set_cookie, now_unix, parse_cookies, parse_form_urlencoded},
 };
 use axum::http::{HeaderMap, HeaderValue, header};
-use chrono::{Duration, Utc};
-use cookie::{Cookie, SameSite};
 use std::sync::Arc;
 
-pub const SESSION_COOKIE_NAME: &str = "idsrv.session";
-pub const SESSION_STATE_COOKIE_NAME: &str = "idsrv.session.state";
+pub const DEFAULT_SESSION_COOKIE_NAME: &str = "idsrv.session";
+pub const DEFAULT_SESSION_STATE_COOKIE_NAME: &str = "idsrv.session.state";
 
 #[derive(Clone)]
 pub struct InteractionService {
+    pub(crate) state: Arc<ServerState>,
+}
+
+#[derive(Clone)]
+pub struct SessionManagementService {
     pub(crate) state: Arc<ServerState>,
 }
 
@@ -42,6 +47,7 @@ pub struct AuthorizationContext {
     pub client: Client,
     pub redirect_uri: String,
     pub scopes: Vec<String>,
+    pub resources: Vec<String>,
     pub identity_resources: Vec<IdentityResource>,
     pub api_scopes: Vec<ApiScope>,
     pub offline_access: bool,
@@ -91,6 +97,15 @@ pub struct DeviceAuthorizationContext {
     pub requested_scopes: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct BackchannelLoginRequest {
+    pub auth_req_id: String,
+    pub client: Client,
+    pub requested_scopes: Vec<String>,
+    pub binding_message: Option<String>,
+    pub login_hint: Option<String>,
+}
+
 impl InteractionService {
     pub fn sign_in(&self, subject: Subject) -> Result<SessionCookies, Error> {
         let session_id = random_handle(24);
@@ -99,43 +114,44 @@ impl InteractionService {
             .sessions
             .create(session_id.clone(), subject, lifetime);
 
-        let mut session_cookie = Cookie::build((SESSION_COOKIE_NAME, session_id.clone()))
-            .path("/")
-            .http_only(true)
-            .same_site(SameSite::Lax);
-        let mut state_cookie = Cookie::build((SESSION_STATE_COOKIE_NAME, session_id.clone()))
-            .path("/")
-            .http_only(false)
-            .same_site(SameSite::Lax);
-
-        if self.state.options.require_https_cookies {
-            session_cookie = session_cookie.secure(true);
-            state_cookie = state_cookie.secure(true);
-        }
+        let secure = self.state.options.require_https_cookies;
+        let session_cookie = format_set_cookie(
+            &self.state.options.session_cookie_name,
+            &session_id,
+            true,
+            secure,
+            None,
+        );
+        let state_cookie = format_set_cookie(
+            &self.state.options.session_state_cookie_name,
+            &session_id,
+            false,
+            secure,
+            None,
+        );
 
         Ok(SessionCookies {
             session_id,
-            set_cookie_headers: vec![
-                session_cookie.build().to_string(),
-                state_cookie.build().to_string(),
-            ],
+            set_cookie_headers: vec![session_cookie, state_cookie],
         })
     }
 
     pub fn sign_out(&self, session_id: &str) -> SessionCookies {
         self.state.sessions.remove(session_id);
-        let expired_session = Cookie::build((SESSION_COOKIE_NAME, ""))
-            .path("/")
-            .http_only(true)
-            .max_age(cookie::time::Duration::seconds(0))
-            .build()
-            .to_string();
-        let expired_state = Cookie::build((SESSION_STATE_COOKIE_NAME, ""))
-            .path("/")
-            .http_only(false)
-            .max_age(cookie::time::Duration::seconds(0))
-            .build()
-            .to_string();
+        let expired_session = format_set_cookie(
+            &self.state.options.session_cookie_name,
+            "",
+            true,
+            false,
+            Some(0),
+        );
+        let expired_state = format_set_cookie(
+            &self.state.options.session_state_cookie_name,
+            "",
+            false,
+            false,
+            Some(0),
+        );
         SessionCookies {
             session_id: session_id.to_owned(),
             set_cookie_headers: vec![expired_session, expired_state],
@@ -152,7 +168,7 @@ impl InteractionService {
         let Some(grant) = self.state.grants.get(&pending_key(&req_id)).await? else {
             return Ok(None);
         };
-        if grant.expiration.is_some_and(|e| e <= Utc::now()) {
+        if grant.expiration.is_some_and(|e| e <= now_unix()) {
             return Ok(None);
         }
         let pending: PendingAuthorizeRequest = serde_json::from_str(&grant.data)
@@ -184,6 +200,7 @@ impl InteractionService {
             client,
             redirect_uri: pending.redirect_uri,
             scopes: pending.scopes,
+            resources: pending.resources,
             identity_resources,
             api_scopes,
             offline_access,
@@ -222,15 +239,13 @@ impl InteractionService {
             if response.remember_consent
                 && let Some(sub) = subject_id
             {
-                let now = Utc::now();
+                let now = now_unix();
                 let client = self
                     .state
                     .clients
                     .find_client_by_id(&pending.client_id)
                     .await?;
-                let expiration = client
-                    .and_then(|c| c.consent_lifetime)
-                    .map(|secs| now + Duration::seconds(secs));
+                let expiration = client.and_then(|c| c.consent_lifetime).map(|secs| now + secs);
                 let consent_data = UserConsentData {
                     subject_id: sub.to_owned(),
                     client_id: pending.client_id.clone(),
@@ -267,7 +282,7 @@ impl InteractionService {
         let Some(grant) = self.state.grants.get(&error_key(error_id)).await? else {
             return Ok(None);
         };
-        if grant.expiration.is_some_and(|e| e <= Utc::now()) {
+        if grant.expiration.is_some_and(|e| e <= now_unix()) {
             return Ok(None);
         }
         let msg = serde_json::from_str(&grant.data)
@@ -279,7 +294,7 @@ impl InteractionService {
         let Some(grant) = self.state.grants.get(&logout_key(logout_id)).await? else {
             return Ok(None);
         };
-        if grant.expiration.is_some_and(|e| e <= Utc::now()) {
+        if grant.expiration.is_some_and(|e| e <= now_unix()) {
             return Ok(None);
         }
         let msg: LogoutMessage = serde_json::from_str(&grant.data)
@@ -303,7 +318,7 @@ impl InteractionService {
         let Some(grant) = self.state.grants.get(&key).await? else {
             return Ok(None);
         };
-        if grant.expiration.is_some_and(|e| e <= Utc::now()) {
+        if grant.expiration.is_some_and(|e| e <= now_unix()) {
             return Ok(None);
         }
         let data: DeviceCodeData = serde_json::from_str(&grant.data)
@@ -332,7 +347,7 @@ impl InteractionService {
             .get(&u_key)
             .await?
             .ok_or_else(|| Error::Store("unknown or expired user_code".into()))?;
-        if user_grant.expiration.is_some_and(|e| e <= Utc::now()) {
+        if user_grant.expiration.is_some_and(|e| e <= now_unix()) {
             return Err(Error::Store("user_code expired".into()));
         }
 
@@ -367,40 +382,113 @@ impl InteractionService {
         }
         Ok(())
     }
+
+    pub async fn get_backchannel_login_request(
+        &self,
+        auth_req_id: &str,
+    ) -> Result<Option<BackchannelLoginRequest>, Error> {
+        let Some(grant) = self.state.grants.get(&ciba_key(auth_req_id)).await? else {
+            return Ok(None);
+        };
+        if grant.expiration.is_some_and(|e| e <= now_unix()) {
+            return Ok(None);
+        }
+        let data: BackchannelAuthRequestData = serde_json::from_str(&grant.data)
+            .map_err(|e| Error::Store(format!("corrupt CIBA request: {e}")))?;
+        let Some(client) = self.state.clients.find_client_by_id(&data.client_id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(BackchannelLoginRequest {
+            auth_req_id: data.auth_req_id,
+            client,
+            requested_scopes: data.requested_scopes,
+            binding_message: data.binding_message,
+            login_hint: data.login_hint,
+        }))
+    }
+
+    pub async fn complete_backchannel_login(
+        &self,
+        auth_req_id: &str,
+        subject: Subject,
+        granted_scopes: Option<Vec<String>>,
+    ) -> Result<(), Error> {
+        let key = ciba_key(auth_req_id);
+        let mut grant = self
+            .state
+            .grants
+            .get(&key)
+            .await?
+            .ok_or_else(|| Error::Store("unknown or expired auth_req_id".into()))?;
+        if grant.expiration.is_some_and(|e| e <= now_unix()) {
+            return Err(Error::Store("CIBA request expired".into()));
+        }
+        let mut data: BackchannelAuthRequestData = serde_json::from_str(&grant.data)
+            .map_err(|e| Error::Store(format!("corrupt CIBA request: {e}")))?;
+
+        match granted_scopes {
+            Some(scopes) if !scopes.is_empty() => {
+                data.subject = Some(subject.clone());
+                data.authorized_scopes = scopes;
+                data.is_completed = true;
+                data.is_denied = false;
+            }
+            _ => {
+                data.subject = Some(subject.clone());
+                data.authorized_scopes.clear();
+                data.is_completed = false;
+                data.is_denied = true;
+            }
+        }
+        grant.subject_id = Some(subject.subject_id);
+        grant.data = serde_json::to_string(&data).map_err(|e| Error::Store(e.to_string()))?;
+        self.state.grants.store(grant).await
+    }
 }
 
-pub(crate) fn extract_session_id_from_headers(headers: &HeaderMap) -> Option<String> {
-    let cookie_hdr = headers.get(header::COOKIE)?.to_str().ok()?;
-    for raw in cookie_hdr.split(';') {
-        if let Ok(c) = Cookie::parse(raw.trim())
-            && c.name() == SESSION_COOKIE_NAME
-            && !c.value().is_empty()
-        {
-            return Some(c.value().to_owned());
-        }
+impl SessionManagementService {
+    pub fn query_sessions(&self, filter: &SessionFilter) -> Vec<UserSession> {
+        self.state.sessions.query(filter, now_unix())
     }
-    None
+
+    pub async fn revoke_sessions(&self, filter: &SessionFilter) -> Result<usize, Error> {
+        let removed = self.state.sessions.remove_all(filter);
+        let count = removed.len();
+        for sess in removed {
+            self.state
+                .grants
+                .remove_all(&GrantFilter {
+                    session_id: Some(sess.session_id),
+                    ..Default::default()
+                })
+                .await?;
+        }
+        Ok(count)
+    }
+}
+
+pub(crate) fn extract_session_id_from_headers(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    parse_cookies(headers)
+        .remove(cookie_name)
+        .filter(|s| !s.is_empty())
 }
 
 pub(crate) fn extract_request_id(return_url: &str) -> Option<String> {
-    if let Ok(parsed) = url::Url::parse(return_url) {
-        for (k, v) in parsed.query_pairs() {
-            if k == "requestId" {
-                return Some(v.into_owned());
-            }
-        }
-    }
     let query = return_url.split_once('?')?.1;
-    for (k, v) in form_urlencoded::parse(query.as_bytes()) {
-        if k == "requestId" {
-            return Some(v.into_owned());
-        }
-    }
-    None
+    let query = query.split('#').next().unwrap_or(query);
+    parse_form_urlencoded(query).remove("requestId")
 }
 
 pub(crate) fn pending_key(id: &str) -> String {
     format!("pending_authorize:{id}")
+}
+
+pub(crate) fn par_key(request_uri: &str) -> String {
+    format!("par:{request_uri}")
+}
+
+pub(crate) fn ciba_key(auth_req_id: &str) -> String {
+    format!("ciba:{auth_req_id}")
 }
 
 pub(crate) fn consent_key(subject_id: &str, client_id: &str) -> String {
