@@ -25,3 +25,31 @@ path = "examples/quickstart.rs"
 name = "quickstart_axum"
 path = "examples/quickstart_axum.rs"
 required-features = ["axum"]
+
+[[example]]
+name = "service_to_service"
+path = "examples/service_to_service.rs"
+
+[[example]]
+name = "web_sso_and_logout"
+path = "examples/web_sso_and_logout.rs"
+
+[[example]]
+name = "browser_spa_pkce"
+path = "examples/browser_spa_pkce.rs"
+
+[[example]]
+name = "file_backed_stores"
+path = "examples/file_backed_stores.rs"
+
+[[example]]
+name = "signing_key_rotation"
+path = "examples/signing_key_rotation.rs"
+
+[[example]]
+name = "cli_and_device_flows"
+path = "examples/cli_and_device_flows.rs"
+
+[[example]]
+name = "fapi_dpop_and_enterprise"
+path = "examples/fapi_dpop_and_enterprise.rs"

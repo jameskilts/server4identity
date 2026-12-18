@@ -302,22 +302,30 @@ pub fn build_protected_api_app(
 
     let mut app = HttpApp::new();
     if let Some(origin) = cors_opt {
-        app = app.route(HttpMethod::Options, "/identity", move |_req| {
+        app = app.route(HttpMethod::Options, "/identity", move |req| {
             let origin = origin.clone();
             Box::pin(async move {
-                HttpResponse::empty(204)
-                    .with_header("Access-Control-Allow-Origin", origin)
-                    .with_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-                    .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                let mut resp = HttpResponse::empty(204);
+                if req.header("origin") == Some(origin.as_str()) {
+                    resp = resp
+                        .with_header("Access-Control-Allow-Origin", origin)
+                        .with_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                        .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                        .with_header("Vary", "Origin");
+                }
+                resp
             })
         });
     }
 
     app.get_sync("/identity", move |req| {
+        let req_origin = req.header("origin").map(str::to_owned);
         let with_cors = |mut resp: HttpResponse| {
-            if let Some(origin) = &cors_get {
+            if let (Some(allowed), Some(actual)) = (&cors_get, &req_origin)
+                && actual == allowed
+            {
                 resp = resp
-                    .with_header("Access-Control-Allow-Origin", origin.clone())
+                    .with_header("Access-Control-Allow-Origin", allowed.clone())
                     .with_header("Vary", "Origin");
             }
             resp
