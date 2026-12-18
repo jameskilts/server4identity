@@ -5,14 +5,15 @@ use crate::{
         parse_rsa_public_key_der,
     },
 };
-use ring::{
-    digest,
+use aws_lc_rs::{
+    constant_time, digest,
     rand::{SecureRandom, SystemRandom},
+    rsa::KeySize,
     signature::{
         ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING,
         ECDSA_P384_SHA384_FIXED, ECDSA_P384_SHA384_FIXED_SIGNING,
         EcdsaKeyPair, KeyPair, RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512,
-        RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512, RsaKeyPair, RsaParameters,
+        RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512, RsaEncoding, RsaKeyPair, RsaParameters,
         RsaPublicKeyComponents, UnparsedPublicKey,
     },
 };
@@ -151,6 +152,30 @@ impl fmt::Debug for SigningKey {
 }
 
 impl SigningKey {
+    pub fn generate_rsa(alg: SigningAlgorithm) -> Result<Self, Error> {
+        Self::generate_rsa_with_size(2048, alg)
+    }
+
+    pub fn generate_rsa_with_size(bits: usize, alg: SigningAlgorithm) -> Result<Self, Error> {
+        if !alg.is_rsa() {
+            return Err(Error::Crypto(format!("algorithm {alg} is not an RSA algorithm")));
+        }
+        let key_size = match bits {
+            2048 => KeySize::Rsa2048,
+            3072 => KeySize::Rsa3072,
+            4096 => KeySize::Rsa4096,
+            _ => {
+                return Err(Error::Crypto(format!(
+                    "unsupported RSA key size {bits} (supported: 2048, 3072, 4096)"
+                )))
+            }
+        };
+        let pair = RsaKeyPair::generate(key_size)
+            .map_err(|_| Error::Crypto("RSA key generation failed".into()))?;
+        let kid = random_hex(16);
+        Self::from_rsa_pair(pair, alg, kid)
+    }
+
     pub fn generate_es256() -> Result<Self, Error> {
         Self::generate_ec(SigningAlgorithm::ES256)
     }
@@ -205,7 +230,7 @@ impl SigningKey {
         alg: SigningAlgorithm,
         kid: String,
     ) -> Result<Self, Error> {
-        let (n_bytes, e_bytes) = parse_rsa_public_key_der(pair.public().as_ref())?;
+        let (n_bytes, e_bytes) = parse_rsa_public_key_der(pair.public_key().as_ref())?;
         let jwk = Jwk {
             kty: "RSA".into(),
             key_use: Some("sig".into()),
@@ -226,16 +251,13 @@ impl SigningKey {
     }
 
     fn generate_ec(alg: SigningAlgorithm) -> Result<Self, Error> {
-        let rng = SystemRandom::new();
-        let (ring_alg, crv, coord_len) = match alg {
+        let (ec_alg, crv, coord_len) = match alg {
             SigningAlgorithm::ES256 => (&ECDSA_P256_SHA256_FIXED_SIGNING, "P-256", 32),
             SigningAlgorithm::ES384 => (&ECDSA_P384_SHA384_FIXED_SIGNING, "P-384", 48),
             _ => return Err(Error::Crypto(format!("algorithm {alg} is not an EC algorithm"))),
         };
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(ring_alg, &rng)
+        let pair = EcdsaKeyPair::generate(ec_alg)
             .map_err(|_| Error::Crypto("EC key generation failed".into()))?;
-        let pair = EcdsaKeyPair::from_pkcs8(ring_alg, pkcs8.as_ref(), &rng)
-            .map_err(|_| Error::Crypto("EC key parse failed".into()))?;
 
         let pub_bytes = pair.public_key().as_ref();
         if pub_bytes.len() != 1 + 2 * coord_len || pub_bytes[0] != 0x04 {
@@ -288,7 +310,7 @@ impl SigningKey {
         let rng = SystemRandom::new();
         match &self.inner {
             SigningKeyInner::Rsa(pair) => {
-                let padding: &'static dyn ring::signature::RsaEncoding = match self.alg {
+                let padding: &'static dyn RsaEncoding = match self.alg {
                     SigningAlgorithm::RS256 => &RSA_PKCS1_SHA256,
                     SigningAlgorithm::RS384 => &RSA_PKCS1_SHA384,
                     SigningAlgorithm::RS512 => &RSA_PKCS1_SHA512,
@@ -297,7 +319,7 @@ impl SigningKey {
                     SigningAlgorithm::PS512 => &RSA_PSS_SHA512,
                     _ => unreachable!(),
                 };
-                let mut sig = vec![0u8; pair.public().modulus_len()];
+                let mut sig = vec![0u8; pair.public_modulus_len()];
                 pair.sign(padding, &rng, message, &mut sig)
                     .map_err(|_| Error::Crypto("RSA signing failed".into()))?;
                 Ok(sig)
@@ -455,17 +477,17 @@ impl Jwk {
                         .as_deref()
                         .ok_or_else(|| Error::Crypto("JWK missing e".into()))?,
                 )?;
-                let ring_alg: &'static RsaParameters = match alg {
-                    SigningAlgorithm::RS256 => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-                    SigningAlgorithm::RS384 => &ring::signature::RSA_PKCS1_2048_8192_SHA384,
-                    SigningAlgorithm::RS512 => &ring::signature::RSA_PKCS1_2048_8192_SHA512,
-                    SigningAlgorithm::PS256 => &ring::signature::RSA_PSS_2048_8192_SHA256,
-                    SigningAlgorithm::PS384 => &ring::signature::RSA_PSS_2048_8192_SHA384,
-                    SigningAlgorithm::PS512 => &ring::signature::RSA_PSS_2048_8192_SHA512,
+                let verify_alg: &'static RsaParameters = match alg {
+                    SigningAlgorithm::RS256 => &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256,
+                    SigningAlgorithm::RS384 => &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA384,
+                    SigningAlgorithm::RS512 => &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA512,
+                    SigningAlgorithm::PS256 => &aws_lc_rs::signature::RSA_PSS_2048_8192_SHA256,
+                    SigningAlgorithm::PS384 => &aws_lc_rs::signature::RSA_PSS_2048_8192_SHA384,
+                    SigningAlgorithm::PS512 => &aws_lc_rs::signature::RSA_PSS_2048_8192_SHA512,
                     _ => return Err(Error::Crypto(format!("RSA key cannot verify {alg}"))),
                 };
                 RsaPublicKeyComponents { n, e }
-                    .verify(ring_alg, message, signature)
+                    .verify(verify_alg, message, signature)
                     .map_err(|_| Error::Crypto("RSA signature verification failed".into()))
             }
             "EC" => {
@@ -603,14 +625,7 @@ pub fn sha256_bytes_b64(input: &[u8]) -> String {
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 pub fn create_hash_claim(value: &str, alg: SigningAlgorithm) -> String {

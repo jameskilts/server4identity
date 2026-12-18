@@ -455,9 +455,7 @@ impl AutomaticKeyManager {
         match alg {
             SigningAlgorithm::ES256 => SigningKey::generate_es256(),
             SigningAlgorithm::ES384 => SigningKey::generate_es384(),
-            other => Err(Error::Config(format!(
-                "AutomaticKeyManager supports ECDSA (ES256/ES384) generation without external RSA generator; got {other}"
-            ))),
+            rsa_alg => SigningKey::generate_rsa(rsa_alg),
         }
     }
 

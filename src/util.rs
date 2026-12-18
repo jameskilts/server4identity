@@ -324,7 +324,7 @@ pub fn html_escape(input: &str) -> String {
 // -----------------------------------------------------------------------------
 
 /// Parses a DER-encoded RSAPublicKey `SEQUENCE { modulus INTEGER, publicExponent INTEGER }`
-/// (the format returned by `ring::signature::RsaKeyPair::public().as_ref()`),
+/// (the format returned by `aws_lc_rs::signature::RsaKeyPair::public_key().as_ref()`),
 /// returning `(n, e)` as big-endian unsigned bytes with leading zeroes stripped.
 pub fn parse_rsa_public_key_der(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Error> {
     let (tag, body, rest) = read_der_tlv(der)?;

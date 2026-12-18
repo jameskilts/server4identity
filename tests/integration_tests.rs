@@ -12,12 +12,11 @@ use identity_server::{
     InteractionService, Jwk, JwkSet, ProtocolError, SamlServiceProvider,
     Secret, SessionFilter, SigningAlgorithm, SigningKey, Subject, TestUser, create_hash_claim,
     util::{
-        b64_encode, b64url_encode, encode_form_urlencoded, json_response, now_unix,
+        b64_encode, encode_form_urlencoded, json_response, now_unix,
         parse_form_urlencoded, url_encode,
     },
     verify_saml_response,
 };
-use ring::digest;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -462,8 +461,7 @@ fn parse_url_fragment(url: &str) -> HashMap<String, String> {
 }
 
 fn pkce_s256(verifier: &str) -> String {
-    let d = digest::digest(&digest::SHA256, verifier.as_bytes());
-    b64url_encode(d.as_ref())
+    identity_server::crypto::sha256_base64url(verifier)
 }
 
 fn basic_header(id: &str, secret: &str) -> String {
@@ -675,8 +673,10 @@ fn default_test_server(
 
 #[tokio::test]
 async fn test_discovery_and_multi_key_jwks() {
-    let k1 = SigningKey::generate_es256().unwrap().with_kid("ec256-1");
-    let k2 = SigningKey::generate_es384().unwrap().with_kid("ec384-1");
+    let k1 = SigningKey::generate_rsa(SigningAlgorithm::RS256)
+        .unwrap()
+        .with_kid("rsa-1");
+    let k2 = SigningKey::generate_es256().unwrap().with_kid("ec256-1");
     let ck = SigningKey::generate_es256().unwrap().with_kid("cli-1");
     let fk = SigningKey::generate_es256().unwrap().with_kid("fapi-1");
     let server = default_test_server(
@@ -711,8 +711,14 @@ async fn test_discovery_and_multi_key_jwks() {
     )
     .unwrap();
     assert_eq!(jwks.keys.len(), 2);
-    assert!(jwks.keys.iter().any(|k| k.kid.as_deref() == Some("ec256-1")));
-    assert!(jwks.keys.iter().any(|k| k.kid.as_deref() == Some("ec384-1")));
+    let rsa_jwk = jwks
+        .keys
+        .iter()
+        .find(|k| k.kid.as_deref() == Some("rsa-1"))
+        .expect("RSA key in JWKS");
+    assert_eq!(rsa_jwk.kty, "RSA");
+    assert!(rsa_jwk.n.is_some() && rsa_jwk.e.is_some());
+    assert!(jwks.keys.iter().any(|k| k.kid.as_deref() == Some("ec256-1") && k.kty == "EC"));
 }
 
 #[tokio::test]
@@ -1457,7 +1463,7 @@ async fn test_custom_client_store_and_automatic_key_rotation() {
         }
     }
 
-    let mgr = Arc::new(AutomaticKeyManager::new(SigningAlgorithm::ES256, 3600, 7200).unwrap());
+    let mgr = Arc::new(AutomaticKeyManager::new(SigningAlgorithm::RS256, 3600, 7200).unwrap());
     let server = IdentityServer::builder()
         .with_signing_key_store(mgr.clone())
         .with_client_store(Arc::new(CustomClientStore))
@@ -1477,12 +1483,12 @@ async fn test_custom_client_store_and_automatic_key_rotation() {
         )
         .await
         .json();
-    let kid1 = identity_server::crypto::decode_jwt_header_unverified(
+    let hdr1 = identity_server::crypto::decode_jwt_header_unverified(
         t1["access_token"].as_str().unwrap(),
     )
-    .unwrap()
-    .kid
     .unwrap();
+    assert_eq!(hdr1.alg, "RS256");
+    let kid1 = hdr1.kid.unwrap();
 
     mgr.rotate_now().unwrap();
     let t2 = api
@@ -1501,19 +1507,26 @@ async fn test_custom_client_store_and_automatic_key_rotation() {
     .unwrap();
     assert_ne!(kid1, kid2);
 
-    // Both old and new keys are published in JWKS during retention window
+    // Both old and new RSA keys are published in JWKS during retention window
     let jwks: JwkSet = serde_json::from_value(
         api.get(&format!("{base}/.well-known/openid-configuration/jwks"))
             .await
             .json(),
     )
     .unwrap();
-    assert!(jwks.keys.iter().any(|k| k.kid.as_deref() == Some(kid1.as_str())));
-    assert!(jwks.keys.iter().any(|k| k.kid.as_deref() == Some(kid2.as_str())));
+    assert!(jwks.keys.iter().any(|k| k.kid.as_deref() == Some(kid1.as_str()) && k.kty == "RSA"));
+    assert!(jwks.keys.iter().any(|k| k.kid.as_deref() == Some(kid2.as_str()) && k.kty == "RSA"));
     verify_with_jwks(&jwks, t1["access_token"].as_str().unwrap());
     verify_with_jwks(&jwks, t2["access_token"].as_str().unwrap());
 
-    // Confirm PEM parser rejects invalid PEM gracefully without external rsa crate
+    // Confirm PS256 signing & verification with AWS-LC RSA key
+    let ps_key = SigningKey::generate_rsa(SigningAlgorithm::PS256).unwrap();
+    let ps_jwt = ps_key.sign_jwt("JWT", &json!({"sub": "ps256-user"})).unwrap();
+    let (ps_hdr, ps_claims) = ps_key.public_jwk().verify_jwt(&ps_jwt).unwrap();
+    assert_eq!(ps_hdr.alg, "PS256");
+    assert_eq!(ps_claims["sub"], "ps256-user");
+
+    // Confirm PEM parser rejects invalid PEM gracefully
     assert!(SigningKey::from_rsa_pem(sample_rsa_2048_pkcs8_pem(), SigningAlgorithm::RS256, "pem1").is_err());
 }
 
@@ -1993,7 +2006,9 @@ async fn test_v8_ciba_and_session_management() {
 
 #[tokio::test]
 async fn test_v8_scim_provisioning_and_saml_sso_bridge() {
-    let k1 = SigningKey::generate_es256().unwrap().with_kid("saml-k1");
+    let k1 = SigningKey::generate_rsa(SigningAlgorithm::RS256)
+        .unwrap()
+        .with_kid("saml-k1");
     let k2 = SigningKey::generate_es384().unwrap();
     let ck = SigningKey::generate_es256().unwrap();
     let fk = SigningKey::generate_es256().unwrap();
