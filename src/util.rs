@@ -265,6 +265,53 @@ pub fn is_valid_absolute_uri_no_fragment(uri: &str) -> bool {
     extract_origin(uri).is_some()
 }
 
+pub fn is_safe_redirect_uri(uri: &str) -> bool {
+    if !is_valid_absolute_uri_no_fragment(uri) {
+        return false;
+    }
+    let Some((scheme, _)) = uri.split_once("://") else {
+        return false;
+    };
+    let lower = scheme.to_ascii_lowercase();
+    !matches!(lower.as_str(), "javascript" | "data" | "vbscript")
+}
+
+pub fn is_valid_host_header(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 255
+        || host.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() || !addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (hostname, port_opt) = match host.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host, None),
+    };
+    if hostname.is_empty()
+        || !hostname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    match port_opt {
+        Some(port) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        None => true,
+    }
+}
+
 pub fn parse_cookies(headers: &HttpHeaders) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for raw in headers.get_all("cookie") {
@@ -366,10 +413,13 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), Error> {
         }
         (len, 2 + num_octets)
     };
-    if input.len() < hdr_len + len {
+    let end = hdr_len
+        .checked_add(len)
+        .ok_or_else(|| Error::Crypto("DER length overflow".into()))?;
+    if input.len() < end {
         return Err(Error::Crypto("truncated DER value".into()));
     }
-    Ok((tag, &input[hdr_len..hdr_len + len], &input[hdr_len + len..]))
+    Ok((tag, &input[hdr_len..end], &input[end..]))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

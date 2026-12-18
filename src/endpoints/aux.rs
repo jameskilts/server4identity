@@ -13,19 +13,20 @@ use crate::{
     server::ServerState,
     stores::ProfileDataContext,
     tokens::{
-        effective_subject_id, revoke_tokens_for_session, validate_access_token, validate_jwt,
-        validate_presented_access_token,
+        JwtKind, effective_subject_id, revoke_tokens_for_session,
+        validate_access_token_with_typ, validate_jwt_with_kind,
+        validate_presented_access_token_with_typ,
     },
     util::{append_query_param, html_escape, now_unix},
     validation::{
         authenticate_api_resource, authenticate_client, extract_access_token_and_scheme,
-        validate_resource_indicators, validate_scopes,
+        is_scope_allowed_for_client, validate_resource_indicators, validate_scopes,
     },
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -59,13 +60,14 @@ async fn process_userinfo(
     let userinfo_url = format!("{base_url}/connect/userinfo");
     let (scheme, token) = extract_access_token_and_scheme(&req.headers, form.as_ref())?;
 
-    let validation = validate_presented_access_token(
+    let validation = validate_presented_access_token_with_typ(
         scheme,
         &token,
         &req.headers,
         method,
         &userinfo_url,
         &issuer,
+        &state.options.access_token_jwt_type,
         state.signing_keys.as_ref(),
         state.grants.as_ref(),
         state.clients.as_ref(),
@@ -175,10 +177,15 @@ pub async fn introspect(
     let base_url = state.resolve_base_url(&req.headers);
     let issuer = state.resolve_issuer(&base_url);
 
+    let mut resp_headers = HttpHeaders::new();
+    resp_headers.insert("Cache-Control", "no-store");
+    resp_headers.insert("Pragma", "no-cache");
+
     let mut resp_body = Map::new();
-    let Ok(validation) = validate_access_token(
+    let Ok(validation) = validate_access_token_with_typ(
         token,
         &issuer,
+        &state.options.access_token_jwt_type,
         state.signing_keys.as_ref(),
         state.grants.as_ref(),
         state.clients.as_ref(),
@@ -186,20 +193,19 @@ pub async fn introspect(
     .await
     else {
         resp_body.insert("active".into(), Value::Bool(false));
-        return Ok(HttpResponse::json(200, HttpHeaders::new(), &Value::Object(resp_body)));
+        return Ok(HttpResponse::json(200, resp_headers, &Value::Object(resp_body)));
     };
 
-    let api_scopes: HashSet<&str> = api.scopes.iter().map(String::as_str).collect();
     let visible_scopes: Vec<String> = validation
         .scopes
         .iter()
-        .filter(|s| api_scopes.contains(s.as_str()))
+        .filter(|s| is_scope_allowed_for_client(s, &api.scopes))
         .cloned()
         .collect();
 
     if visible_scopes.is_empty() {
         resp_body.insert("active".into(), Value::Bool(false));
-        return Ok(HttpResponse::json(200, HttpHeaders::new(), &Value::Object(resp_body)));
+        return Ok(HttpResponse::json(200, resp_headers, &Value::Object(resp_body)));
     }
 
     for (k, v) in validation.claims {
@@ -209,7 +215,7 @@ pub async fn introspect(
     }
     resp_body.insert("active".into(), Value::Bool(true));
     resp_body.insert("scope".into(), Value::String(visible_scopes.join(" ")));
-    Ok(HttpResponse::json(200, HttpHeaders::new(), &Value::Object(resp_body)))
+    Ok(HttpResponse::json(200, resp_headers, &Value::Object(resp_body)))
 }
 
 // -----------------------------------------------------------------------------
@@ -225,9 +231,14 @@ pub async fn revocation(
     let issuer = state.resolve_issuer(&base_url);
     let expected_audiences = vec![format!("{base_url}/connect/revocation"), issuer];
 
-    let client =
-        authenticate_client(&req.headers, &form, state.clients.as_ref(), &expected_audiences)
-            .await?;
+    let client = authenticate_client(
+        &req.headers,
+        &form,
+        state.clients.as_ref(),
+        &expected_audiences,
+        &state.dpop_cache,
+    )
+    .await?;
 
     let token = form
         .get("token")
@@ -344,9 +355,14 @@ pub async fn device_authorization(
     let issuer = state.resolve_issuer(&base_url);
     let expected_audiences = vec![format!("{base_url}/connect/deviceauthorization"), issuer];
 
-    let client =
-        authenticate_client(&req.headers, &form, state.clients.as_ref(), &expected_audiences)
-            .await?;
+    let client = authenticate_client(
+        &req.headers,
+        &form,
+        state.clients.as_ref(),
+        &expected_audiences,
+        &state.dpop_cache,
+    )
+    .await?;
 
     if !client.allowed_grant_types.contains(&GrantType::DeviceCode) {
         return Err(ProtocolError::unauthorized_client(
@@ -483,9 +499,14 @@ pub async fn ciba_backchannel_auth(
     let issuer = state.resolve_issuer(&base_url);
     let expected_audiences = vec![format!("{base_url}/connect/ciba"), issuer.clone()];
 
-    let client =
-        authenticate_client(&req.headers, &form, state.clients.as_ref(), &expected_audiences)
-            .await?;
+    let client = authenticate_client(
+        &req.headers,
+        &form,
+        state.clients.as_ref(),
+        &expected_audiences,
+        &state.dpop_cache,
+    )
+    .await?;
     if !client.allowed_grant_types.contains(&GrantType::Ciba) {
         return Err(ProtocolError::unauthorized_client(
             "client is not authorized for CIBA grant",
@@ -505,10 +526,12 @@ pub async fn ciba_backchannel_auth(
     let mut login_hint = form.get("login_hint").filter(|s| !s.is_empty()).cloned();
     if login_hint.is_none()
         && let Some(id_hint) = form.get("id_token_hint").filter(|s| !s.is_empty())
-        && let Ok(res) = validate_jwt(
+        && let Ok(res) = validate_jwt_with_kind(
             id_hint,
             &issuer,
             false,
+            JwtKind::IdToken,
+            None,
             state.signing_keys.as_ref(),
             state.clients.as_ref(),
         )
@@ -613,10 +636,12 @@ async fn process_end_session(
     let mut validated_post_logout_uri: Option<String> = None;
 
     if let Some(id_token_hint) = params.get("id_token_hint").filter(|s| !s.is_empty())
-        && let Ok(res) = validate_jwt(
+        && let Ok(res) = validate_jwt_with_kind(
             id_token_hint,
             &issuer,
             false,
+            JwtKind::IdToken,
+            None,
             state.signing_keys.as_ref(),
             state.clients.as_ref(),
         )
@@ -770,6 +795,7 @@ pub async fn end_session_callback(state: &ServerState, req: &HttpRequest) -> Htt
     let mut headers = HttpHeaders::new();
     headers.insert("Cache-Control", "no-store, no-cache");
     headers.insert("Pragma", "no-cache");
+    headers.insert("Referrer-Policy", "no-referrer");
     headers.insert("Content-Type", "text/html; charset=utf-8");
     let html = format!(
         "<!DOCTYPE html><html><head>{redirect_meta}</head><body>{iframes_html}<p>Signed out.</p></body></html>"

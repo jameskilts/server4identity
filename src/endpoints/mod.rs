@@ -126,28 +126,37 @@ async fn dispatch_route(state: Arc<ServerState>, req: &HttpRequest) -> HttpRespo
             _ => HttpResponse::method_not_allowed(),
         },
         "/scim/v2/ServiceProviderConfig"
-            if state.user_store.is_some() && eps.enable_scim =>
+            if state.user_store.is_some() && state.scim_required_scope.is_some() && eps.enable_scim =>
         {
             match method {
                 HttpMethod::Get => crate::scim::service_provider_config(),
                 _ => HttpResponse::method_not_allowed(),
             }
         }
-        "/scim/v2/Schemas" if state.user_store.is_some() && eps.enable_scim => match method {
-            HttpMethod::Get => crate::scim::schemas(),
-            _ => HttpResponse::method_not_allowed(),
-        },
-        "/scim/v2/Users" if state.user_store.is_some() && eps.enable_scim => match method {
-            HttpMethod::Get => crate::scim::list_users(&state, req)
-                .await
-                .unwrap_or_else(|e| e.into_http_response()),
-            HttpMethod::Post => crate::scim::create_user(&state, req)
-                .await
-                .unwrap_or_else(|e| e.into_http_response()),
-            _ => HttpResponse::method_not_allowed(),
-        },
+        "/scim/v2/Schemas"
+            if state.user_store.is_some() && state.scim_required_scope.is_some() && eps.enable_scim =>
+        {
+            match method {
+                HttpMethod::Get => crate::scim::schemas(),
+                _ => HttpResponse::method_not_allowed(),
+            }
+        }
+        "/scim/v2/Users"
+            if state.user_store.is_some() && state.scim_required_scope.is_some() && eps.enable_scim =>
+        {
+            match method {
+                HttpMethod::Get => crate::scim::list_users(&state, req)
+                    .await
+                    .unwrap_or_else(|e| e.into_http_response()),
+                HttpMethod::Post => crate::scim::create_user(&state, req)
+                    .await
+                    .unwrap_or_else(|e| e.into_http_response()),
+                _ => HttpResponse::method_not_allowed(),
+            }
+        }
         _ if path.starts_with("/scim/v2/Users/")
             && state.user_store.is_some()
+            && state.scim_required_scope.is_some()
             && eps.enable_scim =>
         {
             let id = &path["/scim/v2/Users/".len()..];

@@ -3,7 +3,7 @@ use crate::{
     http::{HttpHeaders, HttpRequest, HttpResponse},
     models::{ScimPatchRequest, ScimUser},
     server::ServerState,
-    tokens::validate_presented_access_token,
+    tokens::validate_presented_access_token_with_typ,
     validation::extract_access_token_and_scheme,
 };
 use serde_json::json;
@@ -18,13 +18,14 @@ async fn authorize_scim(
     let issuer = state.resolve_issuer(&base_url);
     let htu = format!("{base_url}{path}");
     let (scheme, token) = extract_access_token_and_scheme(headers, None)?;
-    let validation = validate_presented_access_token(
+    let validation = validate_presented_access_token_with_typ(
         scheme,
         &token,
         headers,
         method,
         &htu,
         &issuer,
+        &state.options.access_token_jwt_type,
         state.signing_keys.as_ref(),
         state.grants.as_ref(),
         state.clients.as_ref(),
@@ -33,9 +34,10 @@ async fn authorize_scim(
     )
     .await?;
 
-    if let Some(required) = &state.scim_required_scope
-        && !validation.scopes.iter().any(|s| s == required)
-    {
+    let Some(required) = &state.scim_required_scope else {
+        return Err(ProtocolError::insufficient_scope("scim"));
+    };
+    if !validation.scopes.iter().any(|s| s == required) {
         return Err(ProtocolError::insufficient_scope(required));
     }
     Ok(())

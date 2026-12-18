@@ -49,8 +49,14 @@ pub async fn pushed_authorization(
         form.insert(k.clone(), v.clone());
     }
 
-    let client =
-        authenticate_client(&req.headers, &form, state.clients.as_ref(), &expected_audiences).await?;
+    let client = authenticate_client(
+        &req.headers,
+        &form,
+        state.clients.as_ref(),
+        &expected_audiences,
+        &state.dpop_cache,
+    )
+    .await?;
 
     if form.contains_key("request_uri") {
         return Err(ProtocolError::invalid_request(
@@ -245,6 +251,7 @@ pub async fn authorize_callback(state: &ServerState, req: &HttpRequest) -> HttpR
         client,
         pending,
         parsed_rt,
+        true,
     )
     .await
 }
@@ -273,20 +280,18 @@ fn resolve_jar_and_params(
     client: &Client,
     issuer: &str,
     authorize_url: &str,
-    mut params: HashMap<String, String>,
+    params: HashMap<String, String>,
     requested_resources: Vec<String>,
 ) -> Result<(HashMap<String, String>, Vec<String>), ProtocolError> {
-    if let Some(request_jwt) = params.get("request").filter(|s| !s.is_empty()).cloned() {
-        let jar_claims = validate_jar_request_object(
-            &request_jwt,
+    if let Some(request_jwt) = params.get("request").filter(|s| !s.is_empty()) {
+        // RFC 9101 §6.3: When a request object is used, outer query/form parameters are ignored.
+        return validate_jar_request_object(
+            request_jwt,
             client,
             issuer,
             authorize_url,
             state.options.strict_jar_validation,
-        )?;
-        for (k, v) in jar_claims {
-            params.insert(k, v);
-        }
+        );
     } else if client.require_request_object || state.options.strict_jar_validation {
         return Err(ProtocolError::invalid_request(
             "signed request object (JAR) is required",
@@ -362,7 +367,8 @@ async fn process_authorize(
 
     let mut dpop_jkt_from_par = None;
     if let Some(request_uri) = params.get("request_uri").filter(|s| !s.is_empty()).cloned() {
-        let Some(grant) = state.grants.consume(&par_key(&request_uri)).await.ok().flatten() else {
+        let p_key = par_key(&request_uri);
+        let Some(grant) = state.grants.get(&p_key).await.ok().flatten() else {
             return redirect_to_error_page(
                 state,
                 ErrorMessage {
@@ -377,7 +383,10 @@ async fn process_authorize(
             )
             .await;
         };
-        if grant.client_id != client.client_id || grant.expiration.is_some_and(|e| e <= now_unix()) {
+        if grant.grant_type != grant_types_store::PAR_REQUEST
+            || grant.client_id != client.client_id
+            || grant.expiration.is_some_and(|e| e <= now_unix())
+        {
             return redirect_to_error_page(
                 state,
                 ErrorMessage {
@@ -392,7 +401,22 @@ async fn process_authorize(
             )
             .await;
         }
-        let Ok(par_data) = serde_json::from_str::<PushedAuthorizationData>(&grant.data) else {
+        let Some(consumed_grant) = state.grants.consume(&p_key).await.ok().flatten() else {
+            return redirect_to_error_page(
+                state,
+                ErrorMessage {
+                    error: "invalid_request_uri".into(),
+                    error_description: Some("request_uri already consumed".into()),
+                    client_id: Some(client.client_id),
+                    redirect_uri: None,
+                    response_mode: None,
+                    ui_locales,
+                    display_mode: display,
+                },
+            )
+            .await;
+        };
+        let Ok(par_data) = serde_json::from_str::<PushedAuthorizationData>(&consumed_grant.data) else {
             return ProtocolError::server_error("corrupt PAR request").into_http_response();
         };
         params = par_data.params;
@@ -510,6 +534,7 @@ async fn process_authorize(
         login_hint: validated.login_hint,
         consent_granted: None,
         consent_denied: false,
+        prior_session_id: None,
         created_at: now_unix(),
     };
 
@@ -521,6 +546,7 @@ async fn process_authorize(
         client,
         pending,
         validated.parsed_rt,
+        false,
     )
     .await
 }
@@ -687,6 +713,7 @@ async fn validate_authorize_params(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn complete_authorize_flow(
     state: &ServerState,
     headers: &HttpHeaders,
@@ -695,6 +722,7 @@ async fn complete_authorize_flow(
     client: Client,
     mut pending: PendingAuthorizeRequest,
     parsed_rt: crate::validation::ParsedResponseType,
+    from_callback: bool,
 ) -> HttpResponse {
     let now = now_unix();
     let session_opt = extract_session_id_from_headers(headers, &state.options.session_cookie_name)
@@ -707,7 +735,12 @@ async fn complete_authorize_flow(
         .any(|p| p == "login" || p == "select_account");
     let prompt_consent = pending.prompt.iter().any(|p| p == "consent");
 
-    let mut need_login = session_opt.is_none() || prompt_login;
+    let same_session_as_prior = match (&pending.prior_session_id, &session_opt) {
+        (Some(prior), Some(sess)) => !prior.is_empty() && prior == &sess.session_id,
+        _ => false,
+    };
+    let mut need_login =
+        session_opt.is_none() || same_session_as_prior || (prompt_login && pending.prior_session_id.is_none());
     if let Some(sess) = &session_opt {
         if let Some(max_age) = pending.max_age
             && (now - sess.subject.auth_time) > max_age
@@ -728,6 +761,9 @@ async fn complete_authorize_flow(
 
     if need_login {
         if prompt_none {
+            if from_callback {
+                let _ = state.grants.remove(&pending_key(&pending.id)).await;
+            }
             return authorize_error_response(
                 state,
                 &issuer,
@@ -741,9 +777,14 @@ async fn complete_authorize_flow(
             )
             .await;
         }
-        pending
-            .prompt
-            .retain(|p| p != "login" && p != "select_account");
+        if prompt_login {
+            pending.prior_session_id = Some(
+                session_opt
+                    .as_ref()
+                    .map(|s| s.session_id.clone())
+                    .unwrap_or_default(),
+            );
+        }
         if let Err(e) = persist_pending_request(state, &pending).await {
             return e.into_http_response();
         }
@@ -793,6 +834,9 @@ async fn complete_authorize_flow(
 
         if (client.require_consent || prompt_consent) && !remembered_ok {
             if prompt_none {
+                if from_callback {
+                    let _ = state.grants.remove(&pending_key(&pending.id)).await;
+                }
                 return authorize_error_response(
                     state,
                     &issuer,
@@ -806,7 +850,6 @@ async fn complete_authorize_flow(
                 )
                 .await;
             }
-            pending.prompt.retain(|p| p != "consent");
             if let Err(e) = persist_pending_request(state, &pending).await {
                 return e.into_http_response();
             }
@@ -822,7 +865,29 @@ async fn complete_authorize_flow(
         pending.scopes.clone()
     };
 
-    let _ = state.grants.remove(&pending_key(&pending.id)).await;
+    if from_callback
+        && state
+            .grants
+            .consume(&pending_key(&pending.id))
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return redirect_to_error_page(
+            state,
+            ErrorMessage {
+                error: "invalid_request".into(),
+                error_description: Some("authorization request already consumed".into()),
+                client_id: Some(client.client_id),
+                redirect_uri: None,
+                response_mode: None,
+                ui_locales: pending.ui_locales,
+                display_mode: pending.display,
+            },
+        )
+        .await;
+    }
 
     let scope_str = effective_scopes.join(" ");
     let (validated_scopes, resources) =

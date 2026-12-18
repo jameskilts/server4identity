@@ -1,7 +1,7 @@
 use crate::{
     crypto::{
-        SigningAlgorithm, create_hash_claim, decode_jwt_header_unverified, random_handle,
-        random_hex,
+        SigningAlgorithm, constant_time_eq, create_hash_claim, decode_jwt_header_unverified,
+        random_handle, random_hex,
     },
     error::{Error, ProtocolError},
     http::HttpHeaders,
@@ -323,6 +323,12 @@ pub async fn create_identity_token(
     key.sign_jwt("JWT", &Value::Object(claims))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JwtKind {
+    AccessToken,
+    IdToken,
+}
+
 /// Creates a JARM (JWT Secured Authorization Response Mode) signed response JWT.
 pub async fn create_jarm_token(
     issuer: &str,
@@ -333,10 +339,6 @@ pub async fn create_jarm_token(
     let key = select_signing_key(state_keys, &client.allowed_signing_algorithms).await?;
     let now = now_unix();
     let mut claims = Map::new();
-    claims.insert("iss".into(), Value::String(issuer.into()));
-    claims.insert("aud".into(), Value::String(client.client_id.clone()));
-    claims.insert("iat".into(), Value::Number(now.into()));
-    claims.insert("exp".into(), Value::Number((now + 300).into()));
     for (k, v) in params {
         if k == "expires_in"
             && let Ok(n) = v.parse::<i64>()
@@ -346,6 +348,10 @@ pub async fn create_jarm_token(
         }
         claims.insert(k.clone(), Value::String(v.clone()));
     }
+    claims.insert("iss".into(), Value::String(issuer.into()));
+    claims.insert("aud".into(), Value::String(client.client_id.clone()));
+    claims.insert("iat".into(), Value::Number(now.into()));
+    claims.insert("exp".into(), Value::Number((now + 300).into()));
     key.sign_jwt("JWT", &Value::Object(claims))
 }
 
@@ -444,53 +450,93 @@ pub async fn create_refresh_token(
     Ok(handle)
 }
 
-pub async fn consume_or_update_refresh_token(
+pub struct LoadedRefreshToken {
+    pub grant: PersistedGrant,
+    pub data: RefreshTokenData,
+}
+
+pub async fn load_refresh_token(
     handle: &str,
     client: &Client,
     grants: &dyn PersistedGrantStore,
-) -> Result<(RefreshTokenData, String), ProtocolError> {
-    let grant = match client.refresh_token_usage {
-        TokenUsage::OneTimeOnly => grants.consume(handle).await,
-        TokenUsage::ReUse => grants.get(handle).await,
-    }
-    .map_err(|e| ProtocolError::server_error(e.to_string()))?
-    .ok_or_else(|| ProtocolError::invalid_grant("invalid refresh token"))?;
+) -> Result<LoadedRefreshToken, ProtocolError> {
+    let grant = grants
+        .get(handle)
+        .await
+        .map_err(|e| ProtocolError::server_error(e.to_string()))?
+        .ok_or_else(|| ProtocolError::invalid_grant("invalid refresh token"))?;
 
     if grant.grant_type != grant_types_store::REFRESH_TOKEN {
         return Err(ProtocolError::invalid_grant("invalid refresh token"));
     }
     if grant.client_id != client.client_id {
-        if client.refresh_token_usage == TokenUsage::OneTimeOnly {
-            let _ = grants.store(grant).await;
-        }
         return Err(ProtocolError::invalid_grant("refresh token belongs to another client"));
+    }
+
+    // RFC 9700 §4.14.2: Replay of an already-rotated OneTimeOnly token revokes the token family
+    if grant.consumed_time.is_some() {
+        let _ = grants
+            .remove_all(&GrantFilter {
+                subject_id: grant.subject_id.clone(),
+                client_id: Some(client.client_id.clone()),
+                ..Default::default()
+            })
+            .await;
+        return Err(ProtocolError::invalid_grant("refresh token reuse detected"));
     }
 
     let now = now_unix();
     if grant.expiration.is_some_and(|exp| exp <= now) {
-        if client.refresh_token_usage == TokenUsage::ReUse {
-            let _ = grants.remove(handle).await;
-        }
+        let _ = grants.remove(handle).await;
         return Err(ProtocolError::invalid_grant("refresh token has expired"));
     }
 
-    let mut data: RefreshTokenData = serde_json::from_str(&grant.data)
+    let data: RefreshTokenData = serde_json::from_str(&grant.data)
         .map_err(|_| ProtocolError::invalid_grant("corrupt refresh token"))?;
     if data.absolute_expiration <= now {
-        if client.refresh_token_usage == TokenUsage::ReUse {
-            let _ = grants.remove(handle).await;
-        }
+        let _ = grants.remove(handle).await;
         return Err(ProtocolError::invalid_grant("refresh token has expired"));
     }
 
+    Ok(LoadedRefreshToken { grant, data })
+}
+
+pub async fn rotate_refresh_token(
+    handle: &str,
+    grant: PersistedGrant,
+    mut data: RefreshTokenData,
+    client: &Client,
+    grants: &dyn PersistedGrantStore,
+) -> Result<String, ProtocolError> {
+    let now = now_unix();
     let new_handle = match client.refresh_token_usage {
-        TokenUsage::OneTimeOnly => random_handle(32),
+        TokenUsage::OneTimeOnly => {
+            let Some(mut consumed) = grants
+                .consume(handle)
+                .await
+                .map_err(|e| ProtocolError::server_error(e.to_string()))?
+            else {
+                let _ = grants
+                    .remove_all(&GrantFilter {
+                        subject_id: grant.subject_id,
+                        client_id: Some(client.client_id.clone()),
+                        ..Default::default()
+                    })
+                    .await;
+                return Err(ProtocolError::invalid_grant("refresh token reuse detected"));
+            };
+            consumed.consumed_time = Some(now);
+            let _ = grants.store(consumed).await;
+            random_handle(32)
+        }
         TokenUsage::ReUse => handle.to_owned(),
     };
 
     let new_exp = match client.refresh_token_expiration {
         TokenExpiration::Absolute => data.absolute_expiration,
-        TokenExpiration::Sliding => (now + client.sliding_refresh_token_lifetime).min(data.absolute_expiration),
+        TokenExpiration::Sliding => {
+            (now + client.sliding_refresh_token_lifetime).min(data.absolute_expiration)
+        }
     };
 
     data.version = data.version.saturating_add(1);
@@ -515,7 +561,7 @@ pub async fn consume_or_update_refresh_token(
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?;
 
-    Ok((data, new_handle))
+    Ok(new_handle)
 }
 
 pub async fn revoke_tokens_for_session(
@@ -548,8 +594,28 @@ pub async fn validate_access_token(
     grants: &dyn PersistedGrantStore,
     clients: &dyn crate::stores::ClientStore,
 ) -> Result<TokenValidationResult, ProtocolError> {
+    validate_access_token_with_typ(token, expected_issuer, "at+jwt", keys, grants, clients).await
+}
+
+pub async fn validate_access_token_with_typ(
+    token: &str,
+    expected_issuer: &str,
+    expected_at_typ: &str,
+    keys: &dyn crate::stores::SigningKeyStore,
+    grants: &dyn PersistedGrantStore,
+    clients: &dyn crate::stores::ClientStore,
+) -> Result<TokenValidationResult, ProtocolError> {
     if token.contains('.') {
-        validate_jwt(token, expected_issuer, true, keys, clients).await
+        validate_jwt_with_kind(
+            token,
+            expected_issuer,
+            true,
+            JwtKind::AccessToken,
+            Some(expected_at_typ),
+            keys,
+            clients,
+        )
+        .await
     } else {
         let grant = grants
             .get(token)
@@ -630,7 +696,47 @@ pub async fn validate_presented_access_token(
     replay_cache: &DpopReplayCache,
     clock_skew_seconds: i64,
 ) -> Result<TokenValidationResult, ProtocolError> {
-    let validation = validate_access_token(token, expected_issuer, keys, grants, clients).await?;
+    validate_presented_access_token_with_typ(
+        scheme,
+        token,
+        headers,
+        method,
+        htu,
+        expected_issuer,
+        "at+jwt",
+        keys,
+        grants,
+        clients,
+        replay_cache,
+        clock_skew_seconds,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn validate_presented_access_token_with_typ(
+    scheme: TokenScheme,
+    token: &str,
+    headers: &HttpHeaders,
+    method: &str,
+    htu: &str,
+    expected_issuer: &str,
+    expected_at_typ: &str,
+    keys: &dyn crate::stores::SigningKeyStore,
+    grants: &dyn PersistedGrantStore,
+    clients: &dyn crate::stores::ClientStore,
+    replay_cache: &DpopReplayCache,
+    clock_skew_seconds: i64,
+) -> Result<TokenValidationResult, ProtocolError> {
+    let validation = validate_access_token_with_typ(
+        token,
+        expected_issuer,
+        expected_at_typ,
+        keys,
+        grants,
+        clients,
+    )
+    .await?;
     if let Some(expected_jkt) = &validation.cnf_jkt {
         if scheme != TokenScheme::DPoP {
             return Err(ProtocolError::invalid_dpop_token(
@@ -648,7 +754,7 @@ pub async fn validate_presented_access_token(
             clock_skew_seconds,
         )?
         .ok_or_else(|| ProtocolError::invalid_dpop_token("missing DPoP proof header"))?;
-        if proof.jkt != *expected_jkt {
+        if !constant_time_eq(proof.jkt.as_bytes(), expected_jkt.as_bytes()) {
             return Err(ProtocolError::invalid_dpop_token(
                 "DPoP proof key thumbprint does not match token cnf.jkt",
             ));
@@ -668,8 +774,50 @@ pub async fn validate_jwt(
     keys: &dyn crate::stores::SigningKeyStore,
     clients: &dyn crate::stores::ClientStore,
 ) -> Result<TokenValidationResult, ProtocolError> {
+    validate_jwt_with_kind(
+        token,
+        expected_issuer,
+        validate_lifetime,
+        JwtKind::IdToken,
+        None,
+        keys,
+        clients,
+    )
+    .await
+}
+
+pub async fn validate_jwt_with_kind(
+    token: &str,
+    expected_issuer: &str,
+    validate_lifetime: bool,
+    expected_kind: JwtKind,
+    expected_at_typ: Option<&str>,
+    keys: &dyn crate::stores::SigningKeyStore,
+    clients: &dyn crate::stores::ClientStore,
+) -> Result<TokenValidationResult, ProtocolError> {
     let header = decode_jwt_header_unverified(token)
         .map_err(|e| ProtocolError::invalid_token(e.to_string()))?;
+    let typ_lower = header.typ.as_deref().unwrap_or("").to_ascii_lowercase();
+    match expected_kind {
+        JwtKind::AccessToken => {
+            let expected = expected_at_typ.unwrap_or("at+jwt").to_ascii_lowercase();
+            let app_expected = format!("application/{expected}");
+            if typ_lower != expected && typ_lower != app_expected {
+                return Err(ProtocolError::invalid_token(
+                    "invalid access token typ header",
+                ));
+            }
+        }
+        JwtKind::IdToken => {
+            if matches!(
+                typ_lower.as_str(),
+                "at+jwt" | "application/at+jwt" | "logout+jwt" | "dpop+jwt" | "oauth-authz-req+jwt"
+            ) {
+                return Err(ProtocolError::invalid_token("invalid id_token typ header"));
+            }
+        }
+    }
+
     let all_keys = keys
         .get_signing_keys()
         .await
@@ -693,6 +841,12 @@ pub async fn validate_jwt(
     let obj = claims_val
         .as_object()
         .ok_or_else(|| ProtocolError::invalid_token("invalid JWT payload"))?;
+
+    if obj.contains_key("events") {
+        return Err(ProtocolError::invalid_token(
+            "logout token cannot be used as an access or identity token",
+        ));
+    }
 
     let iss = obj
         .get("iss")
@@ -726,12 +880,20 @@ pub async fn validate_jwt(
         _ => Vec::new(),
     };
 
-    let client_id = obj
-        .get("client_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| audiences.first().cloned())
-        .unwrap_or_default();
+    let client_id = match expected_kind {
+        JwtKind::AccessToken => obj
+            .get("client_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ProtocolError::invalid_token("access token missing client_id"))?
+            .to_owned(),
+        JwtKind::IdToken => obj
+            .get("client_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| audiences.first().cloned())
+            .unwrap_or_default(),
+    };
 
     if !client_id.is_empty() {
         let client = clients

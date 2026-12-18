@@ -12,7 +12,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -20,6 +20,7 @@ use std::{
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HttpMethod {
@@ -382,6 +383,36 @@ pub struct BuiltInServer {
     app: Arc<HttpApp>,
 }
 
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn(counter: &Arc<AtomicUsize>) -> Option<ConnGuard> {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < MAX_CONCURRENT_CONNECTIONS).then_some(cur + 1)
+        })
+        .ok()
+        .map(|_| ConnGuard(Arc::clone(counter)))
+}
+
+fn spawn_connection(mut stream: TcpStream, app: &Arc<HttpApp>, active: &Arc<AtomicUsize>) {
+    if let Some(guard) = try_acquire_conn(active) {
+        let app = Arc::clone(app);
+        thread::spawn(move || {
+            let _guard = guard;
+            let _ = handle_connection(stream, &app);
+        });
+    } else {
+        let resp = HttpResponse::text(503, reason_phrase(503));
+        let _ = write_http_response(&mut stream, &resp);
+    }
+}
+
 impl BuiltInServer {
     pub fn bind(addr: &str, app: HttpApp) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
@@ -396,15 +427,13 @@ impl BuiltInServer {
     }
 
     pub fn serve(self) -> io::Result<()> {
+        let active = Arc::new(AtomicUsize::new(0));
         for stream in self.listener.incoming() {
             let stream = match stream {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let app = Arc::clone(&self.app);
-            thread::spawn(move || {
-                let _ = handle_connection(stream, &app);
-            });
+            spawn_connection(stream, &self.app, &active);
         }
         Ok(())
     }
@@ -417,15 +446,13 @@ impl BuiltInServer {
         let app = self.app;
 
         let thread = thread::spawn(move || {
+            let active = Arc::new(AtomicUsize::new(0));
             for stream in listener.incoming() {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
                 if let Ok(s) = stream {
-                    let app = Arc::clone(&app);
-                    thread::spawn(move || {
-                        let _ = handle_connection(s, &app);
-                    });
+                    spawn_connection(s, &app, &active);
                 }
             }
         });
@@ -485,18 +512,75 @@ fn handle_connection(mut stream: TcpStream, app: &HttpApp) -> io::Result<()> {
     write_http_response(&mut stream, &resp)
 }
 
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    overflow_status: u16,
+) -> Result<Option<String>, u16> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().map_err(|_| 400u16)?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(buf).map(Some).map_err(|_| 400u16);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if take > max_bytes.saturating_sub(buf.len()) {
+                return Err(overflow_status);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return String::from_utf8(buf).map(Some).map_err(|_| 400u16);
+        }
+        if available.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(overflow_status);
+        }
+        let len = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
 fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, u16> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|_| 500u16)?);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).map_err(|_| 400u16)?;
-    if n == 0 {
+    let Some(request_line) = read_bounded_line(&mut reader, MAX_HEADER_BYTES, 431)? else {
         return Ok(None);
-    }
+    };
     let trimmed_line = request_line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed_line.split_whitespace();
     let method_str = parts.next().ok_or(400u16)?;
     let target = parts.next().ok_or(400u16)?;
-    let _version = parts.next().ok_or(400u16)?;
+    let version = parts.next().ok_or(400u16)?;
+    if parts.next().is_some() || !version.starts_with("HTTP/") {
+        return Err(400);
+    }
 
     let method = HttpMethod::parse(method_str);
     let target_no_frag = target.split('#').next().unwrap_or(target);
@@ -507,26 +591,43 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, u16>
 
     let mut headers = HttpHeaders::new();
     let mut header_bytes = request_line.len();
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).map_err(|_| 400u16)?;
-        if read == 0 {
-            break;
-        }
-        header_bytes += read;
-        if header_bytes > MAX_HEADER_BYTES {
-            return Err(431);
-        }
+    while let Some(line) = read_bounded_line(&mut reader, MAX_HEADER_BYTES - header_bytes, 431)? {
+        header_bytes += line.len();
         let line_trimmed = line.trim_end_matches(['\r', '\n']);
         if line_trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = line_trimmed.split_once(':') {
-            headers.append(k.trim(), v.trim());
-        } else {
+        let Some((raw_k, raw_v)) = line_trimmed.split_once(':') else {
+            return Err(400);
+        };
+        let k = raw_k.trim();
+        if !is_valid_header_name(k) {
             return Err(400);
         }
+        headers.append(k, raw_v.trim());
     }
+
+    // RFC 9112 §6.3: Reject conflicting Transfer-Encoding + Content-Length or multiple Content-Lengths
+    let has_te = headers.contains("transfer-encoding");
+    let cl_values: Vec<&str> = headers.get_all("content-length").collect();
+    if has_te && !cl_values.is_empty() {
+        return Err(400);
+    }
+
+    let content_length = if cl_values.is_empty() {
+        None
+    } else {
+        let mut parsed_len = None;
+        for raw in cl_values {
+            let val: usize = raw.trim().parse().map_err(|_| 400u16)?;
+            match parsed_len {
+                None => parsed_len = Some(val),
+                Some(prev) if prev != val => return Err(400),
+                Some(_) => {}
+            }
+        }
+        parsed_len
+    };
 
     if headers
         .get("expect")
@@ -538,11 +639,13 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, u16>
     let is_chunked = headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    if has_te && !is_chunked {
+        return Err(400);
+    }
 
     let body = if is_chunked {
         read_chunked_body(&mut reader)?
-    } else if let Some(cl_raw) = headers.get("content-length") {
-        let len: usize = cl_raw.parse().map_err(|_| 400u16)?;
+    } else if let Some(len) = content_length {
         if len > MAX_BODY_BYTES {
             return Err(413);
         }
@@ -565,11 +668,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, u16>
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, u16> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).map_err(|_| 400u16)?;
-        if n == 0 {
+        let Some(size_line) = read_bounded_line(reader, 256, 400)? else {
             return Err(400);
-        }
+        };
         let size_hex = size_line
             .trim_end_matches(['\r', '\n'])
             .split(';')
@@ -578,11 +679,18 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, u16> {
             .trim();
         let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| 400u16)?;
         if chunk_len == 0 {
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            let mut trailer_bytes = 0usize;
+            while let Some(trailer) =
+                read_bounded_line(reader, MAX_HEADER_BYTES - trailer_bytes, 431)?
+            {
+                trailer_bytes += trailer.len();
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
             break;
         }
-        if out.len() + chunk_len > MAX_BODY_BYTES {
+        if chunk_len > MAX_BODY_BYTES.saturating_sub(out.len()) {
             return Err(413);
         }
         let mut chunk = vec![0u8; chunk_len];
@@ -590,6 +698,9 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, u16> {
         out.extend_from_slice(&chunk);
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).map_err(|_| 400u16)?;
+        if crlf != *b"\r\n" {
+            return Err(400);
+        }
     }
     Ok(out)
 }
@@ -605,8 +716,12 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Resul
         if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("connection") {
             continue;
         }
+        let clean_k: String = k.chars().filter(|c| !matches!(c, '\r' | '\n' | ':')).collect();
+        if clean_k.is_empty() {
+            continue;
+        }
         let clean_v = v.replace(['\r', '\n'], "");
-        head.push_str(&format!("{k}: {clean_v}\r\n"));
+        head.push_str(&format!("{clean_k}: {clean_v}\r\n"));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
@@ -632,6 +747,7 @@ fn reason_phrase(status: u16) -> &'static str {
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     }
 }

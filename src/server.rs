@@ -16,8 +16,8 @@ use crate::{
         PersistedGrantStore, ProfileService, ResourceOwnerPasswordValidator, ResourceStore,
         ServerSideSessionStore, SigningKeyStore, UserStore,
     },
-    tokens::{TokenValidationResult, create_logout_token, validate_access_token},
-    util::{BoxFuture, block_on},
+    tokens::{TokenValidationResult, create_logout_token, validate_access_token_with_typ},
+    util::{BoxFuture, block_on, is_valid_host_header},
 };
 use std::{collections::HashMap, io, sync::Arc};
 
@@ -115,6 +115,7 @@ pub struct ServerOptions {
     pub session_cookie_name: String,
     pub session_state_cookie_name: String,
     pub require_https_cookies: bool,
+    pub trust_forwarded_headers: bool,
     pub auto_sign_out_on_end_session: bool,
     pub par_request_lifetime_seconds: i64,
     pub dpop_clock_skew_seconds: i64,
@@ -138,6 +139,7 @@ impl Default for ServerOptions {
             session_cookie_name: DEFAULT_SESSION_COOKIE_NAME.into(),
             session_state_cookie_name: DEFAULT_SESSION_STATE_COOKIE_NAME.into(),
             require_https_cookies: false,
+            trust_forwarded_headers: false,
             auto_sign_out_on_end_session: false,
             par_request_lifetime_seconds: 300,
             dpop_clock_skew_seconds: 300,
@@ -172,8 +174,17 @@ impl ServerState {
         if let Some(origin) = &self.options.public_origin {
             return origin.trim_end_matches('/').to_owned();
         }
-        if let Some(host) = headers.get("host") {
-            let scheme = headers.get("x-forwarded-proto").unwrap_or("http");
+        if let Some(host) = headers.get("host")
+            && is_valid_host_header(host)
+        {
+            let scheme = if self.options.trust_forwarded_headers {
+                match headers.get("x-forwarded-proto") {
+                    Some(p) if p.eq_ignore_ascii_case("https") => "https",
+                    _ => "http",
+                }
+            } else {
+                "http"
+            };
             return format!("{scheme}://{host}");
         }
         self.options
@@ -246,9 +257,10 @@ impl IdentityServer {
         token: &str,
         issuer: &str,
     ) -> Result<TokenValidationResult, ProtocolError> {
-        validate_access_token(
+        validate_access_token_with_typ(
             token,
             issuer.trim_end_matches('/'),
+            &self.state.options.access_token_jwt_type,
             self.state.signing_keys.as_ref(),
             self.state.grants.as_ref(),
             self.state.clients.as_ref(),

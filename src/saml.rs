@@ -1,5 +1,5 @@
 use crate::{
-    crypto::{Jwk, SigningAlgorithm, random_hex, sha256_bytes_b64},
+    crypto::{Jwk, SigningAlgorithm, constant_time_eq, random_hex, sha256_bytes_b64},
     error::{Error, ProtocolError},
     http::{HttpHeaders, HttpRequest, HttpResponse},
     interaction::extract_session_id_from_headers,
@@ -118,7 +118,7 @@ async fn process_sso(
     }
 
     let unsigned_assertion = format!(
-        r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{id}" IssueInstant="{now}" Version="2.0"><saml:Issuer>{iss}</saml:Issuer><saml:Subject><saml:NameID Format="{nif}">{sub}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="{exp}" Recipient="{acs}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="{now}" NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>{aud}</saml:AudienceRestriction></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{auth_time}" SessionIndex="{sid}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement>{attrs}</saml:AttributeStatement></saml:Assertion>"#,
+        r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{id}" IssueInstant="{now}" Version="2.0"><saml:Issuer>{iss}</saml:Issuer><saml:Subject><saml:NameID Format="{nif}">{sub}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="{exp}" Recipient="{acs}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="{now}" NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>{aud}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{auth_time}" SessionIndex="{sid}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement>{attrs}</saml:AttributeStatement></saml:Assertion>"#,
         id = html_escape(&assertion_id),
         iss = html_escape(&issuer),
         nif = html_escape(&sp.name_id_format),
@@ -196,6 +196,25 @@ pub fn verify_saml_response(saml_response_b64: &str, jwk: &Jwk) -> Result<(Strin
     let xml = String::from_utf8(xml_bytes)
         .map_err(|e| Error::Crypto(format!("invalid SAML XML UTF-8: {e}")))?;
 
+    // Reject duplicate elements to prevent XML Signature Wrapping (XSW)
+    for token in [
+        "<saml:Assertion ",
+        "</saml:Assertion>",
+        "<ds:Signature ",
+        "</ds:Signature>",
+        "<ds:SignedInfo ",
+        "</ds:SignedInfo>",
+        "<ds:DigestValue>",
+        "<ds:SignatureValue>",
+        "<saml:NameID",
+    ] {
+        if xml.matches(token).count() != 1 {
+            return Err(Error::Crypto(format!(
+                "SAML response must contain exactly one '{token}'"
+            )));
+        }
+    }
+
     let sig_start = xml
         .find("<ds:Signature ")
         .ok_or_else(|| Error::Crypto("SAML response missing <ds:Signature>".into()))?;
@@ -213,17 +232,23 @@ pub fn verify_saml_response(saml_response_b64: &str, jwk: &Jwk) -> Result<(Strin
         .map(|i| assertion_start + i + "</saml:Assertion>".len())
         .ok_or_else(|| Error::Crypto("unterminated <saml:Assertion>".into()))?;
 
+    if !(assertion_start < sig_start && sig_end < assertion_end) {
+        return Err(Error::Crypto(
+            "SAML <ds:Signature> must be enveloped inside <saml:Assertion>".into(),
+        ));
+    }
+
     let unsigned_assertion = format!(
         "{}{}",
         &xml[assertion_start..sig_start],
         &xml[sig_end..assertion_end]
     );
 
-    let digest_val = extract_xml_tag_text(sig_block, "ds:DigestValue")?;
-    let computed_digest = sha256_bytes_b64(unsigned_assertion.as_bytes());
-    if digest_val != computed_digest {
-        return Err(Error::Crypto("SAML assertion digest mismatch".into()));
-    }
+    let assertion_open_tag = unsigned_assertion
+        .split('>')
+        .next()
+        .ok_or_else(|| Error::Crypto("malformed <saml:Assertion>".into()))?;
+    let assertion_id = extract_xml_attr(assertion_open_tag, "ID")?;
 
     let signed_info_start = sig_block
         .find("<ds:SignedInfo ")
@@ -234,22 +259,70 @@ pub fn verify_saml_response(saml_response_b64: &str, jwk: &Jwk) -> Result<(Strin
         .ok_or_else(|| Error::Crypto("unterminated <ds:SignedInfo>".into()))?;
     let signed_info = &sig_block[signed_info_start..signed_info_end];
 
-    let alg_attr_start = signed_info
-        .find("SignatureMethod Algorithm=\"")
-        .map(|i| i + "SignatureMethod Algorithm=\"".len())
-        .ok_or_else(|| Error::Crypto("missing SignatureMethod Algorithm".into()))?;
-    let alg_attr_end = signed_info[alg_attr_start..]
-        .find('"')
-        .map(|i| alg_attr_start + i)
-        .ok_or_else(|| Error::Crypto("malformed SignatureMethod Algorithm".into()))?;
-    let alg = SigningAlgorithm::from_str(&signed_info[alg_attr_start..alg_attr_end])?;
+    let ref_uri = extract_xml_attr(signed_info, "URI")?;
+    if ref_uri != format!("#{assertion_id}") {
+        return Err(Error::Crypto(
+            "SAML <ds:Reference URI> does not match Assertion ID".into(),
+        ));
+    }
+
+    let digest_val = extract_xml_tag_text(sig_block, "ds:DigestValue")?;
+    let computed_digest = sha256_bytes_b64(unsigned_assertion.as_bytes());
+    if !constant_time_eq(digest_val.as_bytes(), computed_digest.as_bytes()) {
+        return Err(Error::Crypto("SAML assertion digest mismatch".into()));
+    }
+
+    let alg_attr = extract_xml_attr(signed_info, "Algorithm")
+        .and_then(|_| {
+            signed_info
+                .find("SignatureMethod ")
+                .and_then(|idx| extract_xml_attr(&signed_info[idx..], "Algorithm").ok())
+                .ok_or_else(|| Error::Crypto("missing SignatureMethod Algorithm".into()))
+        })?;
+    let alg = SigningAlgorithm::from_str(&alg_attr)?;
 
     let sig_b64 = extract_xml_tag_text(sig_block, "ds:SignatureValue")?;
     let sig_bytes = b64_decode(&sig_b64)?;
     jwk.verify_raw(alg, signed_info.as_bytes(), &sig_bytes)?;
 
+    if let Some(cond_idx) = unsigned_assertion.find("<saml:Conditions ")
+        && let Some(cond_end) = unsigned_assertion[cond_idx..].find('>')
+    {
+        let cond_tag = &unsigned_assertion[cond_idx..cond_idx + cond_end];
+        let now = now_unix();
+        if let Ok(nb_str) = extract_xml_attr(cond_tag, "NotBefore") {
+            let nb: i64 = nb_str
+                .parse()
+                .map_err(|_| Error::Crypto("invalid SAML NotBefore".into()))?;
+            if now + 60 < nb {
+                return Err(Error::Crypto("SAML assertion not yet valid".into()));
+            }
+        }
+        if let Ok(nooa_str) = extract_xml_attr(cond_tag, "NotOnOrAfter") {
+            let nooa: i64 = nooa_str
+                .parse()
+                .map_err(|_| Error::Crypto("invalid SAML NotOnOrAfter".into()))?;
+            if now >= nooa + 60 {
+                return Err(Error::Crypto("SAML assertion expired".into()));
+            }
+        }
+    }
+
     let name_id = extract_xml_tag_text(&unsigned_assertion, "saml:NameID")?;
     Ok((name_id, unsigned_assertion))
+}
+
+fn extract_xml_attr(tag: &str, attr: &str) -> Result<String, Error> {
+    let needle = format!("{attr}=\"");
+    let start = tag
+        .find(&needle)
+        .map(|i| i + needle.len())
+        .ok_or_else(|| Error::Crypto(format!("missing XML attribute {attr}")))?;
+    let end = tag[start..]
+        .find('"')
+        .map(|i| start + i)
+        .ok_or_else(|| Error::Crypto(format!("malformed XML attribute {attr}")))?;
+    Ok(tag[start..end].to_owned())
 }
 
 fn extract_xml_tag_text(xml: &str, tag: &str) -> Result<String, Error> {

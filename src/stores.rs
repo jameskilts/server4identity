@@ -973,7 +973,9 @@ impl ServerSideSessionStore for InMemorySessionStore {
     }
 }
 
-/// DPoP replay cache (`jti` deduplication) and HMAC-like stateless/windowed DPoP nonce validator.
+/// Bounded replay cache for DPoP `jti`s, `private_key_jwt` `jti`s, and stateless DPoP nonces.
+const MAX_REPLAY_ENTRIES: usize = 65_536;
+
 pub struct DpopReplayCache {
     seen_jtis: RwLock<HashMap<String, i64>>,
     nonce_secret: String,
@@ -993,19 +995,41 @@ impl DpopReplayCache {
         }
     }
 
-    /// Checks and records `jti` uniqueness for `(jkt, htm, htu)`. Returns `false` if replayed.
+    /// Checks and records `jti` uniqueness for a DPoP key thumbprint (`jkt`). Returns `false` if replayed.
     pub fn check_and_record_jti(&self, jkt: &str, jti: &str, now: i64, ttl_seconds: i64) -> bool {
-        let key = format!("{jkt}:{jti}");
+        self.record_unique_key(format!("dpop:{jkt}:{jti}"), now, ttl_seconds)
+    }
+
+    /// Checks and records `jti` uniqueness for a `private_key_jwt` client assertion. Returns `false` if replayed.
+    pub fn check_and_record_assertion_jti(
+        &self,
+        client_id: &str,
+        jti: &str,
+        now: i64,
+        ttl_seconds: i64,
+    ) -> bool {
+        self.record_unique_key(format!("assertion:{client_id}:{jti}"), now, ttl_seconds)
+    }
+
+    fn record_unique_key(&self, key: String, now: i64, ttl_seconds: i64) -> bool {
         let Ok(mut guard) = self.seen_jtis.write() else {
             return false;
         };
-        if guard.len() > 4096 {
-            guard.retain(|_, exp| *exp > now);
-        }
         if let Some(&exp) = guard.get(&key)
             && exp > now
         {
             return false;
+        }
+        if guard.len() >= 4096 {
+            guard.retain(|_, exp| *exp > now);
+        }
+        if guard.len() >= MAX_REPLAY_ENTRIES {
+            let evict_count = (guard.len() - MAX_REPLAY_ENTRIES) + (MAX_REPLAY_ENTRIES / 16).max(1);
+            let mut entries: Vec<(String, i64)> = guard.iter().map(|(k, &v)| (k.clone(), v)).collect();
+            entries.sort_by_key(|(_, exp)| *exp);
+            for (k, _) in entries.into_iter().take(evict_count) {
+                guard.remove(&k);
+            }
         }
         guard.insert(key, now + ttl_seconds);
         true

@@ -33,8 +33,14 @@ impl IdentityServer {
 
         if eps.enable_discovery {
             router = router
-                .route("/.well-known/openid-configuration", get(axum_dispatch))
-                .route("/.well-known/openid-configuration/jwks", get(axum_dispatch));
+                .route(
+                    "/.well-known/openid-configuration",
+                    get(axum_dispatch).options(axum_dispatch),
+                )
+                .route(
+                    "/.well-known/openid-configuration/jwks",
+                    get(axum_dispatch).options(axum_dispatch),
+                );
         }
         if eps.enable_authorize {
             router = router
@@ -45,16 +51,24 @@ impl IdentityServer {
             router = router.route("/connect/par", post(axum_dispatch));
         }
         if eps.enable_token {
-            router = router.route("/connect/token", post(axum_dispatch));
+            router = router.route("/connect/token", post(axum_dispatch).options(axum_dispatch));
         }
         if eps.enable_userinfo {
-            router = router.route("/connect/userinfo", get(axum_dispatch).post(axum_dispatch));
+            router = router.route(
+                "/connect/userinfo",
+                get(axum_dispatch)
+                    .post(axum_dispatch)
+                    .options(axum_dispatch),
+            );
         }
         if eps.enable_introspection {
             router = router.route("/connect/introspect", post(axum_dispatch));
         }
         if eps.enable_revocation {
-            router = router.route("/connect/revocation", post(axum_dispatch));
+            router = router.route(
+                "/connect/revocation",
+                post(axum_dispatch).options(axum_dispatch),
+            );
         }
         if eps.enable_device_authorization {
             router = router.route("/connect/deviceauthorization", post(axum_dispatch));
@@ -71,7 +85,10 @@ impl IdentityServer {
             router = router.route("/connect/checksession", get(axum_dispatch));
         }
 
-        if self.state.user_store.is_some() && eps.enable_scim {
+        if self.state.user_store.is_some()
+            && self.state.scim_required_scope.is_some()
+            && eps.enable_scim
+        {
             router = router
                 .route("/scim/v2/ServiceProviderConfig", get(axum_dispatch))
                 .route("/scim/v2/Schemas", get(axum_dispatch))

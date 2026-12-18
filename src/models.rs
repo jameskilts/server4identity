@@ -1,7 +1,7 @@
 use crate::{
     crypto::{Jwk, SigningAlgorithm, constant_time_eq, sha256_base64, sha512_base64},
     error::Error,
-    util::now_unix,
+    util::{is_safe_redirect_uri, now_unix},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -496,6 +496,20 @@ impl Client {
         }
         if !self.allowed_grant_types.is_empty() {
             Self::validate_grant_types(&self.allowed_grant_types)?;
+        }
+        for uri in self
+            .redirect_uris
+            .iter()
+            .chain(self.post_logout_redirect_uris.iter())
+            .chain(self.front_channel_logout_uri.iter())
+            .chain(self.back_channel_logout_uri.iter())
+        {
+            if !is_safe_redirect_uri(uri) {
+                return Err(Error::Config(format!(
+                    "unsafe or invalid URI '{uri}' on client '{}'",
+                    self.client_id
+                )));
+            }
         }
         Ok(())
     }
@@ -1008,6 +1022,8 @@ pub struct PendingAuthorizeRequest {
     pub login_hint: Option<String>,
     pub consent_granted: Option<Vec<String>>,
     pub consent_denied: bool,
+    #[serde(default)]
+    pub prior_session_id: Option<String>,
     pub created_at: i64,
 }
 

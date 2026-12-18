@@ -10,8 +10,8 @@ use crate::{
     server::ServerState,
     stores::ExtensionGrantContext,
     tokens::{
-        AccessTokenRequest, IdentityTokenRequest, TokenResponse, consume_or_update_refresh_token,
-        create_access_token, create_identity_token, create_refresh_token,
+        AccessTokenRequest, IdentityTokenRequest, TokenResponse, create_access_token,
+        create_identity_token, create_refresh_token, load_refresh_token, rotate_refresh_token,
     },
     util::now_unix,
     validation::{
@@ -38,9 +38,14 @@ pub async fn token(state: &ServerState, req: &HttpRequest) -> Result<HttpRespons
         }
     }
 
-    let client =
-        authenticate_client(&req.headers, &form, state.clients.as_ref(), &expected_audiences)
-            .await?;
+    let client = authenticate_client(
+        &req.headers,
+        &form,
+        state.clients.as_ref(),
+        &expected_audiences,
+        &state.dpop_cache,
+    )
+    .await?;
 
     let require_dpop_nonce = client.require_dpop
         && matches!(
@@ -185,7 +190,7 @@ async fn handle_authorization_code(
 
     let grant = state
         .grants
-        .consume(code)
+        .get(code)
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?
         .ok_or_else(|| ProtocolError::invalid_grant("invalid or already consumed authorization code"))?;
@@ -199,8 +204,16 @@ async fn handle_authorization_code(
         ));
     }
     if grant.expiration.is_some_and(|e| e <= now_unix()) {
+        let _ = state.grants.remove(code).await;
         return Err(ProtocolError::invalid_grant("authorization code expired"));
     }
+
+    let grant = state
+        .grants
+        .consume(code)
+        .await
+        .map_err(|e| ProtocolError::server_error(e.to_string()))?
+        .ok_or_else(|| ProtocolError::invalid_grant("invalid or already consumed authorization code"))?;
 
     let code_data: AuthorizationCodeData = serde_json::from_str(&grant.data)
         .map_err(|_| ProtocolError::invalid_grant("corrupt authorization code"))?;
@@ -351,8 +364,8 @@ async fn handle_refresh_token(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ProtocolError::invalid_request("missing refresh_token"))?;
 
-    let (rt_data, new_rt_handle) =
-        consume_or_update_refresh_token(handle, client, state.grants.as_ref()).await?;
+    let loaded = load_refresh_token(handle, client, state.grants.as_ref()).await?;
+    let rt_data = &loaded.data;
 
     // RFC 9449 §5: public-client refresh tokens bound to a DPoP key must present the same key
     if !client.require_client_secret
@@ -391,17 +404,36 @@ async fn handle_refresh_token(
         validate_scopes(Some(&scope_str), client, state.resources.as_ref(), false).await?;
 
     let effective_resources = if !requested_resources.is_empty() {
-        validate_resource_indicators(requested_resources, state.resources.as_ref(), &validated_scopes).await?
+        let validated = validate_resource_indicators(
+            requested_resources,
+            state.resources.as_ref(),
+            &validated_scopes,
+        )
+        .await?;
+        if !rt_data.resources.is_empty()
+            && !validated.iter().all(|r| rt_data.resources.contains(r))
+        {
+            return Err(ProtocolError::invalid_target(
+                "requested resource exceeds authorized resources",
+            ));
+        }
+        validated
     } else {
-        rt_data.resources
+        rt_data.resources.clone()
     };
+
+    let rt_subject = rt_data.subject.clone();
+    let rt_session_id = rt_data.session_id.clone();
+    let new_rt_handle =
+        rotate_refresh_token(handle, loaded.grant, loaded.data, client, state.grants.as_ref())
+            .await?;
 
     let (access_token, _) = create_access_token(
         AccessTokenRequest {
             issuer,
             client,
-            subject: Some(&rt_data.subject),
-            session_id: rt_data.session_id.as_deref(),
+            subject: Some(&rt_subject),
+            session_id: rt_session_id.as_deref(),
             resources: &resources,
             scopes: &validated_scopes,
             resource_indicators: &effective_resources,
@@ -424,8 +456,8 @@ async fn handle_refresh_token(
                 IdentityTokenRequest {
                     issuer,
                     client,
-                    subject: &rt_data.subject,
-                    session_id: rt_data.session_id.as_deref(),
+                    subject: &rt_subject,
+                    session_id: rt_session_id.as_deref(),
                     resources: &resources,
                     scopes: &validated_scopes,
                     nonce: None,
@@ -536,7 +568,12 @@ async fn handle_device_code(
 
     let now = now_unix();
     if grant.expiration.is_some_and(|e| e <= now) {
-        let _ = state.grants.remove(&d_key).await;
+        state
+        .grants
+        .consume(&d_key)
+        .await
+        .map_err(|e| ProtocolError::server_error(e.to_string()))?
+        .ok_or_else(|| ProtocolError::invalid_grant("device_code already consumed"))?;
         return Err(ProtocolError::expired_token("device_code has expired"));
     }
 
@@ -544,7 +581,12 @@ async fn handle_device_code(
         .map_err(|_| ProtocolError::invalid_grant("corrupt device_code"))?;
 
     if data.is_denied {
-        let _ = state.grants.remove(&d_key).await;
+        state
+        .grants
+        .consume(&d_key)
+        .await
+        .map_err(|e| ProtocolError::server_error(e.to_string()))?
+        .ok_or_else(|| ProtocolError::invalid_grant("device_code already consumed"))?;
         return Err(ProtocolError::access_denied("user denied device authorization"));
     }
 
@@ -568,7 +610,12 @@ async fn handle_device_code(
         return Err(ProtocolError::authorization_pending());
     }
 
-    let _ = state.grants.remove(&d_key).await;
+    state
+        .grants
+        .consume(&d_key)
+        .await
+        .map_err(|e| ProtocolError::server_error(e.to_string()))?
+        .ok_or_else(|| ProtocolError::invalid_grant("device_code already consumed"))?;
 
     let subject = data
         .subject
@@ -657,7 +704,12 @@ async fn handle_ciba(
         return Err(ProtocolError::authorization_pending());
     }
 
-    let _ = state.grants.remove(&key).await;
+    state
+        .grants
+        .consume(&key)
+        .await
+        .map_err(|e| ProtocolError::server_error(e.to_string()))?
+        .ok_or_else(|| ProtocolError::invalid_grant("auth_req_id already consumed"))?;
     let subject = data
         .subject
         .ok_or_else(|| ProtocolError::invalid_grant("CIBA request missing subject"))?;
@@ -665,7 +717,15 @@ async fn handle_ciba(
     let (scopes, resources) =
         validate_scopes(Some(&scope_str), client, state.resources.as_ref(), false).await?;
     let effective_resources = if !requested_resources.is_empty() {
-        validate_resource_indicators(requested_resources, state.resources.as_ref(), &scopes).await?
+        let validated =
+            validate_resource_indicators(requested_resources, state.resources.as_ref(), &scopes)
+                .await?;
+        if !data.resources.is_empty() && !validated.iter().all(|r| data.resources.contains(r)) {
+            return Err(ProtocolError::invalid_target(
+                "requested resource exceeds authorized resources",
+            ));
+        }
+        validated
     } else {
         data.resources
     };

@@ -152,7 +152,20 @@ async fn test_axum_router_and_spaces_integration() {
         let disco: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(disco["issuer"], base_clone);
 
-        // 2. Client credentials + CORS
+        // 2. Client credentials + CORS preflight & POST
+        let (st_opt, hdrs_opt, _) = http_req(
+            "OPTIONS",
+            &format!("{base_clone}/connect/token"),
+            &[("Origin", "https://axum.example.com")],
+            None,
+            &mut cookies,
+        );
+        assert_eq!(st_opt, 204);
+        assert_eq!(
+            hdrs_opt.get("access-control-allow-origin").map(String::as_str),
+            Some("https://axum.example.com")
+        );
+
         let basic = format!(
             "Basic {}",
             b64_encode(format!("{}:{}", url_encode("axum-m2m"), url_encode("axum-secret")).as_bytes())

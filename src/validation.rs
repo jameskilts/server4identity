@@ -1,5 +1,5 @@
 use crate::{
-    crypto::{Jwk, SigningAlgorithm, decode_jwt_header_unverified, sha256_base64url},
+    crypto::{Jwk, SigningAlgorithm, constant_time_eq, decode_jwt_header_unverified, sha256_base64url},
     error::ProtocolError,
     http::HttpHeaders,
     models::{Client, DPoPProofInfo, GrantType, Resources, SecretKind},
@@ -113,6 +113,7 @@ pub async fn authenticate_client(
     form: &HashMap<String, String>,
     clients: &dyn ClientStore,
     expected_audience_uris: &[String],
+    replay_cache: &DpopReplayCache,
 ) -> Result<Client, ProtocolError> {
     let basic = parse_basic_auth(headers)?;
     let form_client_id = form.get("client_id").filter(|s| !s.is_empty()).cloned();
@@ -176,6 +177,17 @@ pub async fn authenticate_client(
         let mut verified = None;
         let hdr = decode_jwt_header_unverified(jwt)
             .map_err(|_| ProtocolError::invalid_client("invalid client assertion header"))?;
+        if let Some(typ) = &hdr.typ {
+            let lower = typ.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "dpop+jwt" | "oauth-authz-req+jwt" | "logout+jwt" | "at+jwt" | "application/at+jwt"
+            ) {
+                return Err(ProtocolError::invalid_client(
+                    "forbidden typ header on client assertion",
+                ));
+            }
+        }
         for secret in &client.client_secrets {
             if secret.is_expired(now) {
                 continue;
@@ -203,6 +215,18 @@ pub async fn authenticate_client(
         if exp <= now {
             return Err(ProtocolError::invalid_client("client assertion expired"));
         }
+        if exp - now > 600 {
+            return Err(ProtocolError::invalid_client(
+                "client assertion lifetime exceeds maximum 600 seconds",
+            ));
+        }
+        if let Some(nbf) = payload.get("nbf").and_then(Value::as_i64)
+            && nbf > now + 60
+        {
+            return Err(ProtocolError::invalid_client(
+                "client assertion not yet valid",
+            ));
+        }
 
         let aud_valid = match payload.get("aud") {
             Some(Value::String(s)) => expected_audience_uris.iter().any(|a| a == s),
@@ -215,6 +239,22 @@ pub async fn authenticate_client(
         if !aud_valid {
             return Err(ProtocolError::invalid_client(
                 "client assertion audience invalid",
+            ));
+        }
+
+        let jti = payload
+            .get("jti")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ProtocolError::invalid_client("client assertion missing jti"))?;
+        if !replay_cache.check_and_record_assertion_jti(
+            &client.client_id,
+            jti,
+            now,
+            (exp - now).clamp(60, 600),
+        ) {
+            return Err(ProtocolError::invalid_client(
+                "client assertion jti replay detected",
             ));
         }
         return Ok(client);
@@ -344,7 +384,7 @@ fn scope_base(scope: &str) -> Option<&str> {
     (!prefix.is_empty() && !param.is_empty()).then_some(prefix)
 }
 
-fn is_scope_allowed_for_client(scope: &str, allowed_scopes: &[String]) -> bool {
+pub(crate) fn is_scope_allowed_for_client(scope: &str, allowed_scopes: &[String]) -> bool {
     if allowed_scopes.iter().any(|s| s == scope) {
         return true;
     }
@@ -485,7 +525,9 @@ pub async fn validate_resource_indicators(
         let matched = all.api_resources.iter().find(|api| {
             let matches_uri = api.resource_uri.as_deref() == Some(res_uri.as_str())
                 || api.name == *res_uri;
-            let matches_scope = api.scopes.iter().any(|s| scope_set.contains(s.as_str()));
+            let matches_scope = scope_set
+                .iter()
+                .any(|granted| is_scope_allowed_for_client(granted, &api.scopes));
             matches_uri && matches_scope
         });
         let Some(api) = matched else {
@@ -603,7 +645,7 @@ pub fn validate_dpop_proof(
             .and_then(Value::as_str)
             .ok_or_else(|| ProtocolError::invalid_dpop_proof("DPoP proof missing ath"))?;
         let expected_ath = sha256_base64url(at);
-        if ath != expected_ath {
+        if !constant_time_eq(ath.as_bytes(), expected_ath.as_bytes()) {
             return Err(ProtocolError::invalid_dpop_proof("DPoP ath mismatch"));
         }
     }
@@ -621,22 +663,28 @@ pub fn validate_dpop_proof(
     }))
 }
 
-/// Validates RFC 9101 JWT-Secured Authorization Request (`request` parameter).
+/// Validates RFC 9101 JWT-Secured Authorization Request (`request` parameter),
+/// returning `(scalar_params, resource_indicators)` solely from the verified JWT payload.
 pub fn validate_jar_request_object(
     request_jwt: &str,
     client: &Client,
     expected_issuer: &str,
     expected_authorize_url: &str,
     strict_jar: bool,
-) -> Result<HashMap<String, String>, ProtocolError> {
+) -> Result<(HashMap<String, String>, Vec<String>), ProtocolError> {
     let hdr = decode_jwt_header_unverified(request_jwt)
         .map_err(|_| ProtocolError::invalid_request_object("malformed JAR header"))?;
-    if strict_jar
-        && let Some(typ) = &hdr.typ
-        && !typ.eq_ignore_ascii_case("oauth-authz-req+jwt")
-        && !typ.eq_ignore_ascii_case("jwt")
-    {
-        return Err(ProtocolError::invalid_request_object("invalid JAR typ header"));
+    if let Some(typ) = &hdr.typ {
+        let lower = typ.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "dpop+jwt" | "logout+jwt" | "at+jwt" | "application/at+jwt"
+        ) {
+            return Err(ProtocolError::invalid_request_object("invalid JAR typ header"));
+        }
+        if strict_jar && lower != "oauth-authz-req+jwt" && lower != "jwt" {
+            return Err(ProtocolError::invalid_request_object("invalid JAR typ header"));
+        }
     }
 
     let now = now_unix();
@@ -704,14 +752,31 @@ pub fn validate_jar_request_object(
     }
 
     let mut out = HashMap::new();
+    let mut resources = Vec::new();
     for (k, v) in obj {
+        if k == "resource" {
+            match v {
+                Value::String(s) if !s.is_empty() => resources.push(s.clone()),
+                Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                            resources.push(s.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         if let Some(s) = v.as_str() {
             out.insert(k.clone(), s.to_owned());
         } else if let Some(n) = v.as_i64() {
             out.insert(k.clone(), n.to_string());
         }
     }
-    Ok(out)
+    out.entry("client_id".into())
+        .or_insert_with(|| client.client_id.clone());
+    Ok((out, resources))
 }
 
 pub fn extract_access_token_and_scheme(

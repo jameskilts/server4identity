@@ -143,13 +143,22 @@ fn main() {
 
     // Push valid PAR request -> authorize -> reject request_uri replay
     let dpop_par = dpop_key.sign_dpop_proof("POST", &par_endpoint, None, None).unwrap();
+    let par_assertion2 = client_auth_key
+        .sign_jwt(
+            "JWT",
+            &json!({
+                "iss": "payments-client", "sub": "payments-client", "aud": &par_endpoint,
+                "jti": "par-2", "iat": now, "exp": now + 60
+            }),
+        )
+        .unwrap();
     let par_resp = http.post_form(
         &par_endpoint,
         &[("DPoP", &dpop_par)],
         &[
             ("client_id", "payments-client"),
             ("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
-            ("client_assertion", &par_assertion),
+            ("client_assertion", &par_assertion2),
             ("redirect_uri", "https://client.example.com/cb"),
             ("response_type", "code"),
             ("scope", "openid profile email payments.write"),
@@ -205,6 +214,15 @@ fn main() {
     let dpop_tok_proof = dpop_key
         .sign_dpop_proof("POST", &token_endpoint, Some(dpop_nonce), None)
         .unwrap();
+    let tok_assertion2 = client_auth_key
+        .sign_jwt(
+            "JWT",
+            &json!({
+                "iss": "payments-client", "sub": "payments-client", "aud": &token_endpoint,
+                "jti": "tok-2", "iat": now, "exp": now + 60
+            }),
+        )
+        .unwrap();
     let tok_json = http
         .post_form(
             &token_endpoint,
@@ -212,7 +230,7 @@ fn main() {
             &[
                 ("grant_type", "authorization_code"),
                 ("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
-                ("client_assertion", &tok_assertion),
+                ("client_assertion", &tok_assertion2),
                 ("code", code),
                 ("redirect_uri", "https://client.example.com/cb"),
                 ("code_verifier", &verifier),

@@ -1599,6 +1599,19 @@ fn test_v8_par_dpop_fapi2_and_resource_indicators() {
     let dpop_par_proof2 = dpop_key
         .sign_dpop_proof("POST", &format!("{base}/connect/par"), None, None)
         .unwrap();
+    let par_assertion2 = fapi_client_key
+        .sign_jwt(
+            "JWT",
+            &json!({
+                "iss": "fapi2-client",
+                "sub": "fapi2-client",
+                "aud": format!("{base}/connect/par"),
+                "jti": "par-jti-2",
+                "iat": now,
+                "exp": now + 60,
+            }),
+        )
+        .unwrap();
     let par_resp = api
         .post_form(
             &format!("{base}/connect/par"),
@@ -1609,7 +1622,7 @@ fn test_v8_par_dpop_fapi2_and_resource_indicators() {
                     "client_assertion_type",
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                 ),
-                ("client_assertion", &par_assertion),
+                ("client_assertion", &par_assertion2),
                 ("redirect_uri", "http://localhost:9999/fapi-cb"),
                 ("response_type", "code"),
                 ("scope", "openid profile api1"),
@@ -1684,6 +1697,19 @@ fn test_v8_par_dpop_fapi2_and_resource_indicators() {
     let dpop_with_nonce = dpop_key
         .sign_dpop_proof("POST", &format!("{base}/connect/token"), Some(&nonce), None)
         .unwrap();
+    let tok_assertion2 = fapi_client_key
+        .sign_jwt(
+            "JWT",
+            &json!({
+                "iss": "fapi2-client",
+                "sub": "fapi2-client",
+                "aud": format!("{base}/connect/token"),
+                "jti": "tok-jti-2",
+                "iat": now,
+                "exp": now + 60,
+            }),
+        )
+        .unwrap();
     let tok_resp = api
         .post_form(
             &format!("{base}/connect/token"),
@@ -1694,7 +1720,7 @@ fn test_v8_par_dpop_fapi2_and_resource_indicators() {
                     "client_assertion_type",
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                 ),
-                ("client_assertion", &tok_assertion),
+                ("client_assertion", &tok_assertion2),
                 ("code", &code),
                 ("redirect_uri", "http://localhost:9999/fapi-cb"),
                 ("code_verifier", verifier),
@@ -1707,6 +1733,19 @@ fn test_v8_par_dpop_fapi2_and_resource_indicators() {
     let at = tok_json["access_token"].as_str().unwrap();
 
     // Replay of same DPoP proof (same jti) rejected
+    let tok_assertion3 = fapi_client_key
+        .sign_jwt(
+            "JWT",
+            &json!({
+                "iss": "fapi2-client",
+                "sub": "fapi2-client",
+                "aud": format!("{base}/connect/token"),
+                "jti": "tok-jti-3",
+                "iat": now,
+                "exp": now + 60,
+            }),
+        )
+        .unwrap();
     let replay_dpop = api
         .post_form(
             &format!("{base}/connect/token"),
@@ -1717,7 +1756,7 @@ fn test_v8_par_dpop_fapi2_and_resource_indicators() {
                     "client_assertion_type",
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                 ),
-                ("client_assertion", &tok_assertion),
+                ("client_assertion", &tok_assertion3),
                 ("code", "dummy"),
                 ("redirect_uri", "http://localhost:9999/fapi-cb"),
                 ("code_verifier", verifier),
@@ -2225,4 +2264,539 @@ fn test_v8_multi_tenancy_spaces() {
     )
     .unwrap();
     assert_eq!(hdr.kid.as_deref(), Some("acme-k1"));
+}
+
+// -----------------------------------------------------------------------------
+// Security Regression Tests
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_security_jwt_confusion_and_assertion_replay() {
+    let k1 = SigningKey::generate_es256().unwrap();
+    let k2 = SigningKey::generate_es384().unwrap();
+    let ck = SigningKey::generate_es256().unwrap().with_kid("pkj-sec");
+    let fk = SigningKey::generate_es256().unwrap();
+    let server = default_test_server(
+        k1,
+        k2,
+        ck.public_jwk().clone(),
+        fk.public_jwk().clone(),
+    );
+    let behavior = TestUiBehavior {
+        deny_consent: false,
+        login_subject_id: "alice-sub".into(),
+        remember_consent: false,
+    };
+    let (_srv, base, srv_ref, _) = spawn_server(server, behavior);
+
+    let mut browser = TestHttpClient::with_cookies();
+    let mut api = TestHttpClient::stateless();
+
+    // Mint an ID token and Logout token, then prove neither works as an Access Token
+    let verifier = "sec_pkce_verifier_0123456789_abcdefghijklmnopqrstuvwxyz";
+    let challenge = pkce_s256(verifier);
+    let auth_url = build_url(
+        &format!("{base}/connect/authorize"),
+        &[
+            ("client_id", "pkce-spa"),
+            ("redirect_uri", "http://localhost:9999/cb"),
+            ("response_type", "code"),
+            ("scope", "openid profile api1"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("nonce", "n-sec"),
+        ],
+    );
+    let auth_resp = run_authorize_browser(&mut browser, &base, &auth_url);
+    let code = parse_url_query(auth_resp.header("location").unwrap())
+        .remove("code")
+        .unwrap();
+    let tok_json = api
+        .post_form(
+            &format!("{base}/connect/token"),
+            &[],
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", "pkce-spa"),
+                ("code", &code),
+                ("redirect_uri", "http://localhost:9999/cb"),
+                ("code_verifier", verifier),
+            ],
+        )
+        .json();
+    let id_token = tok_json["id_token"].as_str().unwrap();
+    let logout_token = block_on(srv_ref.create_backchannel_logout_token(
+        &base,
+        "pkce-spa",
+        Some("alice-sub"),
+        Some("sid-sec"),
+    ))
+    .unwrap();
+
+    // Cross-JWT confusion: ID token and Logout token rejected by validate_access_token & /connect/userinfo
+    assert!(block_on(srv_ref.validate_access_token(id_token, &base)).is_err());
+    assert!(block_on(srv_ref.validate_access_token(&logout_token, &base)).is_err());
+    assert_eq!(
+        api.get_with_headers(
+            &format!("{base}/connect/userinfo"),
+            &[("Authorization", &format!("Bearer {id_token}"))],
+        )
+        .status,
+        401
+    );
+    assert_eq!(
+        api.get_with_headers(
+            &format!("{base}/connect/userinfo"),
+            &[("Authorization", &format!("Bearer {logout_token}"))],
+        )
+        .status,
+        401
+    );
+
+    // private_key_jwt replay detection & forbidden `typ` rejection
+    let now = now_unix();
+    let valid_assertion = ck
+        .sign_jwt(
+            "JWT",
+            &json!({
+                "iss": "jwt-assertion-client",
+                "sub": "jwt-assertion-client",
+                "aud": format!("{base}/connect/token"),
+                "jti": "one-time-jti-1",
+                "iat": now,
+                "exp": now + 60,
+            }),
+        )
+        .unwrap();
+    let first = api.post_form(
+        &format!("{base}/connect/token"),
+        &[],
+        &[
+            ("grant_type", "client_credentials"),
+            ("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
+            ("client_assertion", &valid_assertion),
+            ("scope", "api1"),
+        ],
+    );
+    assert_eq!(first.status, 200);
+
+    // Replay with exact same assertion fails
+    let replay = api.post_form(
+        &format!("{base}/connect/token"),
+        &[],
+        &[
+            ("grant_type", "client_credentials"),
+            ("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
+            ("client_assertion", &valid_assertion),
+            ("scope", "api1"),
+        ],
+    );
+    assert_eq!(replay.status, 400);
+    assert_eq!(replay.json()["error"], "invalid_client");
+
+    // Cross-protocol JWT with typ=oauth-authz-req+jwt rejected as client_assertion
+    let jar_as_assertion = ck
+        .sign_jwt(
+            "oauth-authz-req+jwt",
+            &json!({
+                "iss": "jwt-assertion-client",
+                "sub": "jwt-assertion-client",
+                "aud": format!("{base}/connect/token"),
+                "jti": "jar-confused-jti",
+                "iat": now,
+                "exp": now + 60,
+            }),
+        )
+        .unwrap();
+    let confused = api.post_form(
+        &format!("{base}/connect/token"),
+        &[],
+        &[
+            ("grant_type", "client_credentials"),
+            ("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
+            ("client_assertion", &jar_as_assertion),
+            ("scope", "api1"),
+        ],
+    );
+    assert_eq!(confused.status, 400);
+    assert_eq!(confused.json()["error"], "invalid_client");
+}
+
+#[test]
+fn test_security_prompt_bypass_and_jar_isolation() {
+    let k1 = SigningKey::generate_es256().unwrap();
+    let k2 = SigningKey::generate_es384().unwrap();
+    let ck = SigningKey::generate_es256().unwrap();
+    let fk = SigningKey::generate_es256().unwrap();
+    let server = default_test_server(
+        k1,
+        k2,
+        ck.public_jwk().clone(),
+        fk.public_jwk().clone(),
+    );
+    let behavior = TestUiBehavior {
+        deny_consent: false,
+        login_subject_id: "alice-sub".into(),
+        remember_consent: true,
+    };
+    let (_srv, base, _, _) = spawn_server(server, behavior);
+    let mut browser = TestHttpClient::with_cookies();
+
+    // Establish an active SSO session + remembered consent first
+    let verifier = "bypass_pkce_verifier_0123456789_abcdefghijklmnopqrstuvwxyz";
+    let challenge = pkce_s256(verifier);
+    let initial_url = build_url(
+        &format!("{base}/connect/authorize"),
+        &[
+            ("client_id", "pkce-spa"),
+            ("redirect_uri", "http://localhost:9999/cb"),
+            ("response_type", "code"),
+            ("scope", "openid profile api1"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ],
+    );
+    let _ = run_authorize_browser(&mut browser, &base, &initial_url);
+
+    // 1. Attempt to bypass prompt=login by hitting callback URL directly with existing session cookie
+    let force_login_url = build_url(
+        &format!("{base}/connect/authorize"),
+        &[
+            ("client_id", "pkce-spa"),
+            ("redirect_uri", "http://localhost:9999/cb"),
+            ("response_type", "code"),
+            ("scope", "openid profile api1"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("prompt", "login"),
+        ],
+    );
+    let r1 = browser.get(&force_login_url);
+    assert_eq!(r1.status, 302);
+    let login_loc = r1.header("location").unwrap();
+    let return_url = parse_url_query(login_loc).remove("returnUrl").unwrap();
+    let bypass_attempt = browser.get(&return_url);
+    assert_eq!(bypass_attempt.status, 302);
+    assert!(bypass_attempt.header("location").unwrap().starts_with("/account/login"));
+
+    // 2. Attempt to bypass prompt=consent by hitting callback URL directly
+    let force_consent_url = build_url(
+        &format!("{base}/connect/authorize"),
+        &[
+            ("client_id", "pkce-spa"),
+            ("redirect_uri", "http://localhost:9999/cb"),
+            ("response_type", "code"),
+            ("scope", "openid profile api1"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("prompt", "consent"),
+        ],
+    );
+    let c1 = browser.get(&force_consent_url);
+    assert_eq!(c1.status, 302);
+    let consent_loc = c1.header("location").unwrap();
+    assert!(consent_loc.starts_with("/consent"));
+    let c_return = parse_url_query(consent_loc).remove("returnUrl").unwrap();
+    let c_bypass = browser.get(&c_return);
+    assert_eq!(c_bypass.status, 302);
+    assert!(c_bypass.header("location").unwrap().starts_with("/consent"));
+
+    // 3. JAR RFC 9101 strict parameter isolation: unsigned outer `state` and `resource` ignored
+    let now = now_unix();
+    let jar_jwt = ck
+        .sign_jwt(
+            "oauth-authz-req+jwt",
+            &json!({
+                "iss": "jar-client",
+                "aud": &base,
+                "client_id": "jar-client",
+                "redirect_uri": "http://localhost:9999/jar-cb",
+                "response_type": "code",
+                "response_mode": "query",
+                "scope": "openid profile",
+                "state": "signed-state",
+                "nonce": "signed-nonce",
+                "iat": now,
+                "exp": now + 120,
+            }),
+        )
+        .unwrap();
+    let injected_url = build_url(
+        &format!("{base}/connect/authorize"),
+        &[
+            ("client_id", "jar-client"),
+            ("request", &jar_jwt),
+            ("state", "tampered-outer-state"),
+            ("resource", "https://api1.example.com"),
+        ],
+    );
+    let jar_resp = run_authorize_browser(&mut browser, &base, &injected_url);
+    assert_eq!(jar_resp.status, 302);
+    let q = parse_url_query(jar_resp.header("location").unwrap());
+    assert_eq!(q.get("state").map(String::as_str), Some("signed-state"));
+}
+
+#[test]
+fn test_security_refresh_theft_detection_and_cross_client_grants() {
+    let k1 = SigningKey::generate_es256().unwrap();
+    let k2 = SigningKey::generate_es384().unwrap();
+    let ck = SigningKey::generate_es256().unwrap();
+    let fk = SigningKey::generate_es256().unwrap();
+    let server = default_test_server(
+        k1,
+        k2,
+        ck.public_jwk().clone(),
+        fk.public_jwk().clone(),
+    );
+    let behavior = TestUiBehavior {
+        deny_consent: false,
+        login_subject_id: "alice-sub".into(),
+        remember_consent: false,
+    };
+    let (_srv, base, _, _) = spawn_server(server, behavior);
+
+    let mut browser = TestHttpClient::with_cookies();
+    let mut api = TestHttpClient::stateless();
+
+    let verifier = "theft_pkce_verifier_0123456789_abcdefghijklmnopqrstuvwxyz";
+    let challenge = pkce_s256(verifier);
+    let auth_url = build_url(
+        &format!("{base}/connect/authorize"),
+        &[
+            ("client_id", "pkce-spa"),
+            ("redirect_uri", "http://localhost:9999/cb"),
+            ("response_type", "code"),
+            ("scope", "openid profile api1 offline_access"),
+            ("resource", "https://api1.example.com"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ],
+    );
+    let cb_resp = run_authorize_browser(&mut browser, &base, &auth_url);
+    let code = parse_url_query(cb_resp.header("location").unwrap())
+        .remove("code")
+        .unwrap();
+
+    // Another client presenting Client A's authorization code must NOT destroy Client A's code
+    let attacker_basic = basic_header("m2m-basic", "s3cr3t+with/special=chars");
+    let steal_code = api.post_form(
+        &format!("{base}/connect/token"),
+        &[("Authorization", &attacker_basic)],
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", "http://localhost:9999/cb"),
+            ("code_verifier", verifier),
+        ],
+    );
+    assert_eq!(steal_code.status, 400);
+
+    // Legitimate client exchanges the intact code cleanly
+    let tok1 = api
+        .post_form(
+            &format!("{base}/connect/token"),
+            &[],
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", "pkce-spa"),
+                ("code", &code),
+                ("redirect_uri", "http://localhost:9999/cb"),
+                ("code_verifier", verifier),
+            ],
+        )
+        .json();
+    let rt1 = tok1["refresh_token"].as_str().unwrap().to_owned();
+
+    // Refresh cannot escalate RFC 8707 resource outside authorized set
+    let escalate_res = api.post_form(
+        &format!("{base}/connect/token"),
+        &[],
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", "pkce-spa"),
+            ("refresh_token", &rt1),
+            ("resource", "https://api2.example.com"),
+        ],
+    );
+    assert_eq!(escalate_res.status, 400);
+    assert_eq!(escalate_res.json()["error"], "invalid_target");
+
+    // Failed validation did not burn rt1; legitimate refresh succeeds and rotates rt1 -> rt2
+    let tok2 = api
+        .post_form(
+            &format!("{base}/connect/token"),
+            &[],
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", "pkce-spa"),
+                ("refresh_token", &rt1),
+            ],
+        )
+        .json();
+    let rt2 = tok2["refresh_token"].as_str().unwrap().to_owned();
+
+    // Replaying consumed rt1 revokes the entire token family (invalidating rt2 too!)
+    let replay_rt1 = api.post_form(
+        &format!("{base}/connect/token"),
+        &[],
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", "pkce-spa"),
+            ("refresh_token", &rt1),
+        ],
+    );
+    assert_eq!(replay_rt1.status, 400);
+
+    let after_revocation = api.post_form(
+        &format!("{base}/connect/token"),
+        &[],
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", "pkce-spa"),
+            ("refresh_token", &rt2),
+        ],
+    );
+    assert_eq!(after_revocation.status, 400);
+}
+
+#[test]
+fn test_security_saml_xsw_scim_fail_closed_http_and_uris() {
+    // 1. Unsafe redirect URIs rejected at configuration validation
+    let mut bad_client = Client::public("xss-client");
+    bad_client.redirect_uris = vec!["javascript:alert(1)".into()];
+    assert!(
+        IdentityServer::builder()
+            .with_developer_signing_key()
+            .with_clients([bad_client])
+            .build()
+            .is_err()
+    );
+
+    // 2. SCIM fails closed when scim_required_scope is omitted (even if user store is present)
+    let no_scim_server = IdentityServer::builder()
+        .with_developer_signing_key()
+        .with_test_users([TestUser::new("alice", "pw").subject_id("alice-1")])
+        .with_api_scopes([ApiScope::new("api1")])
+        .with_clients([Client::confidential("m2m", "secret")
+            .grant_types([GrantType::ClientCredentials])
+            .scopes(["api1"])])
+        .build()
+        .unwrap();
+    let handle_ns = no_scim_server.bind("127.0.0.1:0").unwrap().spawn().unwrap();
+    let ns_base = handle_ns.base_url();
+    let mut api = TestHttpClient::stateless();
+    let m2m_tok = api
+        .post_form(
+            &format!("{ns_base}/connect/token"),
+            &[("Authorization", &basic_header("m2m", "secret"))],
+            &[("grant_type", "client_credentials"), ("scope", "api1")],
+        )
+        .json()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let scim_denied = api.get_with_headers(
+        &format!("{ns_base}/scim/v2/Users"),
+        &[("Authorization", &format!("Bearer {m2m_tok}"))],
+    );
+    assert_eq!(scim_denied.status, 404);
+
+    // 3. Host / X-Forwarded-Proto spoofing ignored by default
+    let spoofed = no_scim_server.handle_sync(
+        HttpRequest::new(identity_server::HttpMethod::Get, "/.well-known/openid-configuration")
+            .with_header("Host", "evil.example/path")
+            .with_header("X-Forwarded-Proto", "javascript"),
+    );
+    assert_eq!(spoofed.status, 200);
+    let disco: Value = serde_json::from_slice(&spoofed.body).unwrap();
+    assert_eq!(disco["issuer"], "http://localhost");
+
+    // 4. Built-in HTTP/1.1 parser hardening (smuggling, conflicting CL, unbounded line, chunk overflow)
+    let addr = ns_base.strip_prefix("http://").unwrap();
+    for raw_req in [
+        "POST /connect/token HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+        "POST /connect/token HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+    ] {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw_req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 400"), "unexpected response: {out}");
+    }
+
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let giant_line = format!("GET /{} HTTP/1.1\r\n", "a".repeat(70_000));
+        s.write_all(giant_line.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 431"), "unexpected response: {out}");
+    }
+
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let overflow_chunk = "POST /connect/token HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        s.write_all(overflow_chunk.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 413"), "unexpected response: {out}");
+    }
+
+    // 5. SAML XSW and Expiry checks
+    let k1 = SigningKey::generate_rsa(SigningAlgorithm::RS256).unwrap().with_kid("saml-sec");
+    let k2 = SigningKey::generate_es384().unwrap();
+    let ck = SigningKey::generate_es256().unwrap();
+    let fk = SigningKey::generate_es256().unwrap();
+    let srv_saml = default_test_server(k1, k2, ck.public_jwk().clone(), fk.public_jwk().clone());
+    let behavior = TestUiBehavior {
+        deny_consent: false,
+        login_subject_id: "alice-sub".into(),
+        remember_consent: false,
+    };
+    let (_s, sbase, _, _) = spawn_server(srv_saml, behavior);
+    let mut browser = TestHttpClient::with_cookies();
+    let _ = run_authorize_browser(
+        &mut browser,
+        &sbase,
+        &build_url(
+            &format!("{sbase}/connect/authorize"),
+            &[
+                ("client_id", "hybrid-client"),
+                ("redirect_uri", "http://localhost:9999/hybrid-cb"),
+                ("response_type", "code id_token"),
+                ("scope", "openid profile"),
+                ("nonce", "saml-sec-n"),
+            ],
+        ),
+    );
+    let saml_html = browser
+        .get(&build_url(
+            &format!("{sbase}/saml/sso"),
+            &[("sp_entity_id", "https://saml-sp.example.com")],
+        ))
+        .text();
+    let marker = "name='SAMLResponse' value='";
+    let start = saml_html.find(marker).unwrap() + marker.len();
+    let end = saml_html[start..].find('\'').unwrap() + start;
+    let saml_b64 = &saml_html[start..end];
+    let jwks: JwkSet = serde_json::from_value(
+        api.get(&format!("{sbase}/.well-known/openid-configuration/jwks")).json(),
+    )
+    .unwrap();
+    let saml_jwk = jwks.keys.iter().find(|k| k.kid.as_deref() == Some("saml-sec")).unwrap();
+    let xml_str = String::from_utf8(identity_server::util::b64_decode(saml_b64).unwrap()).unwrap();
+    assert!(xml_str.contains("</saml:Audience></saml:AudienceRestriction>"));
+
+    // Duplicate assertion injection (XSW) must be rejected
+    let xsw_xml = xml_str.replacen(
+        "<saml:Assertion ",
+        "<saml:Assertion ID=\"_evil\"><saml:Subject><saml:NameID>admin</saml:NameID></saml:Subject></saml:Assertion><saml:Assertion ",
+        1,
+    );
+    let xsw_b64 = b64_encode(xsw_xml.as_bytes());
+    assert!(verify_saml_response(&xsw_b64, saml_jwk).is_err());
+
+    // Mismatched Reference URI must be rejected
+    let ref_tampered = xml_str.replacen("<ds:Reference URI=\"#", "<ds:Reference URI=\"#wrong_", 1);
+    assert!(verify_saml_response(&b64_encode(ref_tampered.as_bytes()), saml_jwk).is_err());
 }
