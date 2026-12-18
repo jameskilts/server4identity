@@ -278,7 +278,20 @@ pub struct HttpApp {
     fallback: FallbackHandler,
 }
 
+impl Default for HttpApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HttpApp {
+    pub fn new() -> Self {
+        Self {
+            routes: Vec::new(),
+            fallback: Arc::new(|_req| Box::pin(async { HttpResponse::not_found() })),
+        }
+    }
+
     pub(crate) fn from_server(server: IdentityServer) -> Self {
         Self {
             routes: Vec::new(),

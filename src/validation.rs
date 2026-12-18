@@ -339,6 +339,25 @@ fn parse_jwt_unverified_payload(token: &str) -> Result<(String, Value), Protocol
     Ok((hdr.to_owned(), payload))
 }
 
+fn scope_base(scope: &str) -> Option<&str> {
+    let (prefix, param) = scope.split_once(':')?;
+    (!prefix.is_empty() && !param.is_empty()).then_some(prefix)
+}
+
+fn is_scope_allowed_for_client(scope: &str, allowed_scopes: &[String]) -> bool {
+    if allowed_scopes.iter().any(|s| s == scope) {
+        return true;
+    }
+    let Some(prefix) = scope_base(scope) else {
+        return false;
+    };
+    allowed_scopes.iter().any(|allowed| {
+        allowed == prefix
+            || allowed.strip_suffix(':') == Some(prefix)
+            || allowed.strip_suffix(":*") == Some(prefix)
+    })
+}
+
 pub async fn validate_scopes(
     requested_raw: Option<&str>,
     client: &Client,
@@ -379,7 +398,7 @@ pub async fn validate_scopes(
             offline_access = true;
             continue;
         }
-        if !client.allowed_scopes.contains(scope) {
+        if !is_scope_allowed_for_client(scope, &client.allowed_scopes) {
             return Err(ProtocolError::invalid_scope(format!(
                 "scope '{scope}' is not allowed for client"
             )));
@@ -387,16 +406,25 @@ pub async fn validate_scopes(
         non_offline.push(scope.clone());
     }
 
+    let mut lookup_scopes = Vec::new();
+    for scope in &non_offline {
+        lookup_scopes.push(scope.clone());
+        if let Some(prefix) = scope_base(scope) {
+            lookup_scopes.push(prefix.to_owned());
+            lookup_scopes.push(format!("{prefix}:"));
+        }
+    }
+
     let id_resources = resources
         .find_identity_resources_by_scope(&non_offline)
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?;
     let api_scopes = resources
-        .find_api_scopes_by_name(&non_offline)
+        .find_api_scopes_by_name(&lookup_scopes)
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?;
     let api_resources = resources
-        .find_api_resources_by_scope(&non_offline)
+        .find_api_resources_by_scope(&lookup_scopes)
         .await
         .map_err(|e| ProtocolError::server_error(e.to_string()))?;
 
@@ -407,7 +435,14 @@ pub async fn validate_scopes(
         .collect();
 
     for scope in &non_offline {
-        if !valid_names.contains(scope.as_str()) {
+        let matched = valid_names.contains(scope.as_str())
+            || scope_base(scope).is_some_and(|prefix| {
+                valid_names.contains(prefix)
+                    || valid_names
+                        .iter()
+                        .any(|name| name.strip_suffix(':') == Some(prefix))
+            });
+        if !matched {
             return Err(ProtocolError::invalid_scope(format!(
                 "unknown or disabled scope '{scope}'"
             )));

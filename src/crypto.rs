@@ -250,22 +250,57 @@ impl SigningKey {
         })
     }
 
+    pub fn from_ec_pkcs8_der(
+        der: &[u8],
+        alg: SigningAlgorithm,
+        kid: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let (ec_alg, crv, coord_len) = Self::ec_params(alg)?;
+        let pair = EcdsaKeyPair::from_pkcs8(ec_alg, der)
+            .map_err(|e| Error::Crypto(format!("invalid PKCS#8 EC key: {e}")))?;
+        Self::from_ec_pair(pair, alg, crv, coord_len, kid.into())
+    }
+
+    pub fn to_pkcs8_der(&self) -> Result<Vec<u8>, Error> {
+        match &self.inner {
+            SigningKeyInner::Ec(pair) => pair
+                .to_pkcs8v1()
+                .map(|doc| doc.as_ref().to_vec())
+                .map_err(|_| Error::Crypto("EC PKCS#8 export failed".into())),
+            SigningKeyInner::Rsa(_) => Err(Error::Crypto(
+                "RSA private key export is not supported by aws-lc-rs; import PEM/PKCS#8 directly or use EC keys for generated persistence".into(),
+            )),
+        }
+    }
+
+    fn ec_params(alg: SigningAlgorithm) -> Result<(&'static aws_lc_rs::signature::EcdsaSigningAlgorithm, &'static str, usize), Error> {
+        match alg {
+            SigningAlgorithm::ES256 => Ok((&ECDSA_P256_SHA256_FIXED_SIGNING, "P-256", 32)),
+            SigningAlgorithm::ES384 => Ok((&ECDSA_P384_SHA384_FIXED_SIGNING, "P-384", 48)),
+            _ => Err(Error::Crypto(format!("algorithm {alg} is not an EC algorithm"))),
+        }
+    }
+
     fn generate_ec(alg: SigningAlgorithm) -> Result<Self, Error> {
-        let (ec_alg, crv, coord_len) = match alg {
-            SigningAlgorithm::ES256 => (&ECDSA_P256_SHA256_FIXED_SIGNING, "P-256", 32),
-            SigningAlgorithm::ES384 => (&ECDSA_P384_SHA384_FIXED_SIGNING, "P-384", 48),
-            _ => return Err(Error::Crypto(format!("algorithm {alg} is not an EC algorithm"))),
-        };
+        let (ec_alg, crv, coord_len) = Self::ec_params(alg)?;
         let pair = EcdsaKeyPair::generate(ec_alg)
             .map_err(|_| Error::Crypto("EC key generation failed".into()))?;
+        Self::from_ec_pair(pair, alg, crv, coord_len, random_hex(16))
+    }
 
+    fn from_ec_pair(
+        pair: EcdsaKeyPair,
+        alg: SigningAlgorithm,
+        crv: &str,
+        coord_len: usize,
+        kid: String,
+    ) -> Result<Self, Error> {
         let pub_bytes = pair.public_key().as_ref();
         if pub_bytes.len() != 1 + 2 * coord_len || pub_bytes[0] != 0x04 {
             return Err(Error::Crypto("unexpected EC public key encoding".into()));
         }
         let x = b64url_encode(&pub_bytes[1..1 + coord_len]);
         let y = b64url_encode(&pub_bytes[1 + coord_len..]);
-        let kid = random_hex(16);
 
         let jwk = Jwk {
             kty: "EC".into(),
